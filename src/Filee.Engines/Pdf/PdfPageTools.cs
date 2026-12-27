@@ -4,6 +4,7 @@
 using Filee.Core.Platform;
 using PdfSharp.Drawing;
 using PdfSharp.Pdf;
+using PdfSharp.Pdf.Advanced;
 using PdfSharp.Pdf.IO;
 using PDFtoImage;
 using PDFtoImage.Exceptions;
@@ -36,7 +37,7 @@ public sealed class PdfPreviewSource
 
     public static PdfPreviewSource Open(string path)
     {
-        var pdf = File.ReadAllBytes(path);
+        var pdf = PdfPreflight.Checked(File.ReadAllBytes(path));
         try
         {
             var sizes = Conversion.GetPageSizes(pdf, null)
@@ -50,14 +51,18 @@ public sealed class PdfPreviewSource
         }
     }
 
-    /// <summary>Renders one page, bounded so a poster-sized page cannot make an enormous bitmap.</summary>
-    public PdfPagePreview Preview(int pageIndex = 0, int maxDimension = 2560)
+    /// <summary>
+    /// Renders one page, bounded so a poster-sized page cannot make an enormous bitmap: its longest side is at most
+    /// <paramref name="maxDimension"/> pixels, and it is never sharper than <paramref name="maxDpi"/> (a page shown
+    /// zoomed in asks for more than the usual 150).
+    /// </summary>
+    public PdfPagePreview Preview(int pageIndex = 0, int maxDimension = 2560, int maxDpi = 150)
     {
         if (pageIndex < 0 || pageIndex >= _sizes.Count)
             throw new ArgumentOutOfRangeException(nameof(pageIndex));
         var size = _sizes[pageIndex];
         var longest = Math.Max(size.Width, size.Height);
-        var dpi = longest <= 0 ? 96 : Math.Clamp((int)Math.Floor(maxDimension * 72 / longest), 36, 150);
+        var dpi = longest <= 0 ? 96 : Math.Clamp((int)Math.Floor(maxDimension * 72 / longest), 36, Math.Max(36, maxDpi));
         var options = new RenderOptions(Dpi: dpi, WithAnnotations: true, WithFormFill: true, BackgroundColor: SKColors.White);
         try
         {
@@ -85,7 +90,10 @@ public static class PdfPageTools
 
     /// <summary>Copies pages in the supplied order, optionally from several PDFs, and applies their lossless turns.</summary>
     public static void Save(IReadOnlyList<PdfPageReference> pages, string outputPath,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) => Save(pages, outputPath, cancellationToken, null);
+
+    internal static void Save(IReadOnlyList<PdfPageReference> pages, string outputPath,
+        CancellationToken cancellationToken, PdfMergeStructure.Limits? limits)
     {
         if (pages.Count == 0)
             throw new InvalidOperationException("A PDF must contain at least one page.");
@@ -115,9 +123,12 @@ public static class PdfPageTools
         }
 
         var sources = new Dictionary<string, PdfDocument>(FileSystemPaths.Comparer);
+        var maps = new Dictionary<PdfDocument, Dictionary<PdfObjectID, PdfPage>>();
+        var occurrences = new List<(PdfDocument Source, PdfPage Original, PdfPage Imported)>();
         try
         {
             using var output = new PdfDocument();
+            var structure = new PdfMergeStructure(output, limits ?? new());
             foreach (var item in pages)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -125,14 +136,29 @@ public static class PdfPageTools
                 {
                     source = PdfSharpConverter.Open(item.Path, PdfDocumentOpenMode.Import);
                     sources.Add(item.Path, source);
+                    maps.Add(source, []);
                 }
                 if (item.PageIndex < 0 || item.PageIndex >= source.PageCount)
                     throw new InvalidDataException($"Page {item.PageIndex + 1} no longer exists in {Path.GetFileName(item.Path)}.");
-                var page = output.AddPage(source.Pages[item.PageIndex]);
+                var original = source.Pages[item.PageIndex];
+                var page = output.AddPage(original);
+                structure.Label(source, item.PageIndex, cancellationToken);
+                // PDFsharp maps a repeated source page to its last import; destinations use our first occurrence.
+                maps[source].TryAdd(original.Reference!.ObjectID, page);
+                occurrences.Add((source, original, page));
                 if (item.Rotation != 0)
                     page.Rotate = NormaliseRotation(page.Rotate + item.Rotation);
             }
-            output.Save(outputPath);
+            structure.Normalize(occurrences, cancellationToken);
+            foreach (var source in sources.Values)
+            {
+                structure.Carry(source, maps[source], cancellationToken, partial: true);
+                structure.Attachments(source, cancellationToken);
+            }
+            structure.Separate(output.Pages, cancellationToken);
+            structure.Write(cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            PdfSharpConverter.SaveDated(output, outputPath);
         }
         finally
         {
@@ -187,7 +213,7 @@ public static class PdfPageTools
             PdfSharpConverter.CopyWritable(inputPath, outputPath);
         using var document = PdfSharpConverter.OpenForChanges(outputPath);
         change(document);
-        document.Save(outputPath);
+        PdfSharpConverter.SaveDated(document, outputPath);
     }
 
     private static int NormaliseRotation(int rotation) => ((rotation % 360) + 360) % 360;

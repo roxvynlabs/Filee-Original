@@ -4,6 +4,7 @@
 
 using System.Globalization;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Filee.Core.Conversion;
 using Filee.Core.Presets;
 using Filee.Engines.Infrastructure;
@@ -30,11 +31,15 @@ public class ClipTests(EngineFixture fx) : IClassFixture<EngineFixture>
     [Fact]
     public void A_fast_clip_copies_every_stream_from_the_key_frame_before_the_start()
     {
-        var args = MediaEncoding.ClipCopy("in.mp4", "out.mp4", "mp4", new ClipRange(65.3, 95.3), new MediaOptions(), Movie);
+        // In a file without an index, the copy starts at the key frame KeyFrames found before the start: 63.2 s.
+        var args = MediaEncoding.ClipCopy("in.ts", "out.mp4", "mp4", new ClipRange(65.3, 95.3), new SeekPoint(63.2, 1.4, 63.2, 65.3), new MediaOptions(),
+            Movie);
 
         // Positions in the source, read before the input: FFmpeg seeks instead of decoding up to the start.
-        Assert.Equal("65.300", After(args, "-ss"));
-        Assert.Equal("95.300", After(args, "-to"));
+        Assert.Equal("63.200000", After(args, "-ss"));
+        // A tenth of a millisecond before the end, so a frame decoded at the end itself is always left out.
+        Assert.Equal("95.299900", After(args, "-to"));
+        Assert.DoesNotContain("-copyts", args); // a copy keeps FFmpeg's own timing
         Assert.True(IndexOf(args, "-ss") < IndexOf(args, "-i"));
         Assert.True(IndexOf(args, "-to") < IndexOf(args, "-i"));
         Assert.Equal("copy", After(args, "-c"));
@@ -52,25 +57,27 @@ public class ClipTests(EngineFixture fx) : IClassFixture<EngineFixture>
     public void Clips_take_the_sound_track_the_probe_chose()
     {
         var info = Movie with { Audio = new AudioStreamInfo(2, 48000, "aac", 1) };
-        var fast = MediaEncoding.ClipCopy("in.mp4", "out.mp4", "mp4", new ClipRange(12.5, 42.5), new MediaOptions(), info);
+        var fast = MediaEncoding.ClipCopy("in.mp4", "out.mp4", "mp4", new ClipRange(12.5, 42.5), SeekPoint.Plain(12.5), new MediaOptions(), info);
         Assert.Equal(["0:V:0", "0:a:1"], fast.Where((a, i) => i > 0 && fast[i - 1] == "-map"));
         var exact = MediaEncoding.Plan("in.mp4", "out.mp4", "mp4", new MediaOptions(), info, "work",
             clip: new ClipRange(12.5, 42.5)).Single().Arguments;
         Assert.Equal(["0:V:0", "0:a:1"], exact.Where((a, i) => i > 0 && exact[i - 1] == "-map"));
         var edited = MediaEncoding.ClipEditArguments("in.mp4", "out.mp4", "mp4", Parts(), new MediaOptions(), info);
         Assert.Contains("[0:a:1]asplit=2", After(edited, "-filter_complex"));
+        var seeked = MediaEncoding.ClipEditArguments("in.mp4", "out.mp4", "mp4", Parts(), new MediaOptions(), info, seek: new SeekPoint(9, 2, 10, 10, (1, 15360)));
+        Assert.Contains("[1:a:1]asplit=2", After(seeked, "-filter_complex"));
         Assert.Contains("[0:a:1]", After(MediaEncoding.ClipPreviewAudio("in.mp4", Parts(), Hd, audioTrack: 1), "-filter_complex"));
     }
 
     [Fact]
     public void A_fast_clip_without_sound_leaves_the_audio_out()
     {
-        var args = MediaEncoding.ClipCopy("in.mkv", "out.mkv", "mkv", new ClipRange(0, 15), new MediaOptions { RemoveAudio = true }, Movie);
+        var args = MediaEncoding.ClipCopy("in.mkv", "out.mkv", "mkv", new ClipRange(0, 15), SeekPoint.Plain(0), new MediaOptions { RemoveAudio = true }, Movie);
         Assert.DoesNotContain("0:a:0", args);
         Assert.Contains("-an", args);
         Assert.Equal("matroska", After(args, "-f"));
 
-        var silent = MediaEncoding.ClipCopy("in.mkv", "out.mkv", "mkv", new ClipRange(0, 15), new MediaOptions(), Movie with { Audio = null });
+        var silent = MediaEncoding.ClipCopy("in.mkv", "out.mkv", "mkv", new ClipRange(0, 15), SeekPoint.Plain(0), new MediaOptions(), Movie with { Audio = null });
         Assert.Contains("-an", silent);
     }
 
@@ -78,32 +85,44 @@ public class ClipTests(EngineFixture fx) : IClassFixture<EngineFixture>
     public void A_fast_hevc_clip_keeps_the_tag_apple_plays()
     {
         var hevc = Movie with { Video = Hd with { Codec = "hevc" } };
-        Assert.Equal("hvc1", After(MediaEncoding.ClipCopy("in.mov", "out.mov", "mov", new ClipRange(1, 2), new MediaOptions(), hevc), "-tag:v"));
-        Assert.DoesNotContain("-tag:v", MediaEncoding.ClipCopy("in.mkv", "out.mkv", "mkv", new ClipRange(1, 2), new MediaOptions(), hevc));
+        Assert.Equal("hvc1", After(MediaEncoding.ClipCopy("in.mov", "out.mov", "mov", new ClipRange(1, 2), SeekPoint.Plain(1), new MediaOptions(), hevc), "-tag:v"));
+        Assert.DoesNotContain("-tag:v", MediaEncoding.ClipCopy("in.mkv", "out.mkv", "mkv", new ClipRange(1, 2), SeekPoint.Plain(1), new MediaOptions(), hevc));
     }
 
     [Fact]
     public void A_fast_clip_needs_a_video_and_a_target_ffmpeg_writes()
     {
         Assert.Throws<InvalidOperationException>(() =>
-            MediaEncoding.ClipCopy("in.mp4", "out.mp4", "mp4", new ClipRange(0, 1), new MediaOptions(), Movie with { Video = null }));
+            MediaEncoding.ClipCopy("in.mp4", "out.mp4", "mp4", new ClipRange(0, 1), SeekPoint.Plain(0), new MediaOptions(), Movie with { Video = null }));
         Assert.Throws<NotSupportedException>(() =>
-            MediaEncoding.ClipCopy("in.rm", "out.rm", "rm", new ClipRange(0, 1), new MediaOptions(), Movie));
+            MediaEncoding.ClipCopy("in.rm", "out.rm", "rm", new ClipRange(0, 1), SeekPoint.Plain(0), new MediaOptions(), Movie));
     }
 
     [Fact]
     public void An_exact_clip_is_encoded_with_the_presets_video_options()
     {
         var options = new MediaOptions { Quality = MediaQuality.High, MaxHeight = 720 };
-        var args = MediaEncoding.Plan("in.mp4", "out.mp4", "mp4", options, Movie, "work", clip: new ClipRange(12.5, 42.5)).Single().Arguments;
+        // Read from the key frame at 10 s of a file whose times start at 1.5 s, moved back to a microsecond before
+        // 12.5 s (so the encoder and the muxer count from there), the ends cut by trims in the time base's ticks.
+        var args = MediaEncoding.Plan("in.mp4", "out.mp4", "mp4", options, Movie, "work", clip: new ClipRange(12.5, 42.5),
+            clipSeek: new SeekPoint(10, 1.5, 12.5, 12.5, (1, 15360))).Single().Arguments;
 
-        Assert.Equal("12.500", After(args, "-ss"));
-        Assert.Equal("42.500", After(args, "-to"));
-        Assert.True(IndexOf(args, "-ss") < IndexOf(args, "-i"));
+        Assert.Equal(["-copyts", "-noaccurate_seek", "-ss", "10.000000", "-itsoffset", "-13.999999", "-i", "in.mp4"],
+            args.SkipWhile(a => a != "-copyts").Take(8));
+        Assert.DoesNotContain("-to", args); // the trims end every stream
+        Assert.StartsWith("trim=start_pts=0:end_pts=460800,", After(args, "-vf"));
+        Assert.Equal("atrim=start=0:end=30", After(args, "-af"));
+        // Progress as each picture's time: -progress counts from its first report with -copyts, and only shows the run
+        // is working.
+        Assert.Equal("frame_time={t}", After(args, "-stats_enc_pre_fmt:v:0"));
+        Assert.Equal("pipe:1", After(args, "-progress"));
         // Encoded although the video could be copied (H.264 in MP4): only an encode cuts at any frame.
         Assert.Equal("libx264", After(args, "-c:v"));
         Assert.Contains("720", After(args, "-vf"));
-        Assert.Equal(["0:V:0", "0:a:0"], args.Select((a, i) => (a, i)).Where(x => x.a == "-map").Select(x => args[x.i + 1]));
+        // The sound read on its own from the same point (#2096), as a clip's graph reads it.
+        Assert.Equal(["-copyts", "-noaccurate_seek", "-ss", "10.000000", "-itsoffset", "-13.999999", "-vn", "-i", "in.mp4"],
+            args.Skip(args.ToList().LastIndexOf("-copyts")).Take(9));
+        Assert.Equal(["0:V:0", "1:a:0"], args.Select((a, i) => (a, i)).Where(x => x.a == "-map").Select(x => args[x.i + 1]));
         // The sound too: copied, it would start with the packets before the seek point.
         Assert.Equal("aac", After(args, "-c:a"));
         // Without a clip the same video is only rewrapped, as before.
@@ -126,9 +145,14 @@ public class ClipTests(EngineFixture fx) : IClassFixture<EngineFixture>
     [Fact]
     public void A_frame_for_the_window_is_one_small_jpeg_at_the_time()
     {
-        var args = MediaEncoding.FrameAt("in.mp4", 61.25, "frame.jpg", 96, null);
-        Assert.Equal("61.250", After(args, "-ss"));
+        // Read from the key frame at 60 s, the frames before 61.25 s (in the file's own time) dropped before they are
+        // scaled.
+        var args = MediaEncoding.FrameAt("in.mp4", 61.25, new SeekPoint(60, 0.5, 61.25, 61.25), "frame.jpg", 96, null);
+        Assert.Equal("60.000000", After(args, "-ss"));
         Assert.True(IndexOf(args, "-ss") < IndexOf(args, "-i"));
+        Assert.Contains("-copyts", args);
+        // In microseconds, a microsecond early: a frame read that close to the time counts as shown at it.
+        Assert.StartsWith("settb=AVTB,trim=start=61.749999,", After(args, "-vf"));
         Assert.Equal("1", After(args, "-frames:v"));
         Assert.Equal("mjpeg", After(args, "-c:v"));
         Assert.Contains("min(ih,96)", After(args, "-vf"));
@@ -189,7 +213,8 @@ public class ClipTests(EngineFixture fx) : IClassFixture<EngineFixture>
         return path;
     }
 
-    private sealed record Probed(double Duration, string? VideoCodec, string? AudioCodec, int Frames);
+    /// <param name="SoundDuration">How long the first sound stream lasts; 0 without sound.</param>
+    private sealed record Probed(double Duration, string? VideoCodec, string? AudioCodec, int Frames, double SoundDuration);
 
     private static async Task<Probed> ProbeAsync(string path)
     {
@@ -204,16 +229,25 @@ public class ClipTests(EngineFixture fx) : IClassFixture<EngineFixture>
         var video = streams.First(s => s.GetProperty("codec_type").GetString() == "video");
         var frames = video.TryGetProperty("nb_read_frames", out var n) && int.TryParse(n.GetString(), out var count) ? count : 0;
         var duration = double.Parse(json.RootElement.GetProperty("format").GetProperty("duration").GetString()!, CultureInfo.InvariantCulture);
-        return new Probed(duration, Codec("video"), Codec("audio"), frames);
+        var sound = streams.FirstOrDefault(s => s.GetProperty("codec_type").GetString() == "audio");
+        var soundDuration = sound.ValueKind == JsonValueKind.Object && sound.TryGetProperty("duration", out var d)
+            ? double.Parse(d.GetString()!, CultureInfo.InvariantCulture) : 0;
+        return new Probed(duration, Codec("video"), Codec("audio"), frames, soundDuration);
     }
 
-    private async Task<(ConversionJob Job, string Output)> CutAsync(string source, string target, ClipRange clip, bool exact = false,
+    private Task<(ConversionJob Job, string Output)> CutAsync(string source, string target, ClipRange clip, bool exact = false,
+        Action<Preset>? change = null) =>
+        CutAsync(source, target, ClipEdit.Of(clip), exact, change);
+
+    private async Task<(ConversionJob Job, string Output)> CutAsync(string source, string target, ClipEdit clip, bool exact = false,
         Action<Preset>? change = null)
     {
         var tool = BuiltInData.CreatePresets().Single(p => p.Id == "tool-clip");
         tool.Media.ExactCut = exact;
         change?.Invoke(tool);
-        var job = await fx.ConvertAsync([source], ClipTool.ConversionOf(tool, target, clip));
+        // An FFmpeg that waits for ever on sound (#2029) fails the test instead of hanging it.
+        using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+        var job = await fx.ConvertAsync([source], ClipTool.ConversionOf(tool, target, clip), onJob: job => limit.Token.Register(job.Cancel));
         Assert.True(job.State == JobState.Completed, string.Join("; ", job.Files.Select(f => $"{f.ErrorKey} {f.ErrorDetail}")));
         return (job, Assert.Single(job.Outputs));
     }
@@ -346,21 +380,38 @@ public class ClipTests(EngineFixture fx) : IClassFixture<EngineFixture>
     };
 
     [Fact]
-    public void A_clip_with_parts_is_one_graph_that_reads_the_video_once()
+    public void A_clip_with_parts_is_one_graph_that_reads_the_video_from_the_first_part()
     {
         var graph = MediaEncoding.ClipGraphOf("in.mp4", Parts(), audio: true, 1920, 1080, "30");
 
-        // From the first part to the last, seeking before the input.
-        Assert.Equal(["-ss", "10.000", "-to", "40.000", "-i", "in.mp4"], graph.Inputs);
+        // From the first part to the last, seeking before the input. Without the file's own times (its start time not
+        // read) its sound is read with it: read on its own, an MPEG-TS's sound came up to 1.5 s off the picture.
+        Assert.Equal(["-ss", "10.000000", "-i", "in.mp4"], graph.Inputs);
         Assert.Equal(10 + 2 + 5, graph.Length);
         var filter = graph.Filter;
         Assert.Contains("[0:V:0]split=2[vs0][vs1];", filter);
         Assert.Contains("[0:a:0]asplit=2[as0][as1];", filter);
-        // The parts are cut out of what was read: their times count from the first part's start.
-        Assert.Contains("[vs0]trim=start=0:end=10,setpts=PTS-STARTPTS,fps=30,scale=1920:1080,setsar=1,format=yuv420p[v0]", filter);
-        Assert.Contains("[vs1]trim=start=20:end=30,setpts=(PTS-STARTPTS)/2,", filter);
-        Assert.Contains("[as0]atrim=start=0:end=10,asetpts=PTS-STARTPTS,volume=0.5,", filter);
-        Assert.Contains("[as1]atrim=start=20:end=30,asetpts=PTS-STARTPTS,atempo=2,", filter);
+        // The parts are cut out of what was read: their times count from the first part's start, in microseconds (a
+        // microsecond early), and each part's picture and sound start where the part does, its first frame at the
+        // picture nearest it, or a quarter into it where two frames come in each picture; its pictures end at its
+        // length.
+        Assert.Contains("[vs0]trim=start=0:end=9.999999,settb=AVTB,setpts=PTS-(STARTPTS-(round((STARTPTS*TB-0)*30/1))*1/(30*TB)),"
+            + "fps=30:start_time=0,scale=1920:1080,setsar=1,format=yuv420p,trim=duration=10[v0]", filter);
+        Assert.Contains("[vs1]trim=start=19.999999:end=29.999999,settb=AVTB,"
+            + "setpts=(PTS-(STARTPTS-(round((STARTPTS*TB-19.999999)*30/2)+0.25)*2/(30*TB)))/2,", filter);
+        Assert.Contains("[as0]atrim=start=0:end=9.999999,asetpts=PTS-0/TB,volume=0.5,", filter);
+        Assert.Contains("[as1]atrim=start=19.999999:end=29.999999,asetpts=PTS-19.999999/TB,aresample=first_pts=0,atempo=2,", filter);
+        // Each part's sound runs to the part's end, silent where the video's sound has ended (#2029), cut by time.
+        Assert.Contains("volume=0.5,aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+            + "apad,asetpts='if(isnan(PTS),N/SR/TB,PTS)',atrim=end=10[a0];", filter);
+        Assert.Contains("apad,asetpts='if(isnan(PTS),N/SR/TB,PTS)',atrim=end=5[a2];", filter);
+        // From a key frame KeyFrames found: read from it, moved back to just before the first part, video cut in ticks.
+        var seeked = MediaEncoding.ClipGraphOf("in.mp4", Parts(), audio: true, 1920, 1080, "30", seek: new SeekPoint(9, 2, 10, 10, (1, 15360)));
+        // Its sound read on its own from there (#2096), with the same seek.
+        Assert.Equal(["-copyts", "-noaccurate_seek", "-ss", "9.000000", "-itsoffset", "-11.999999", "-i", "in.mp4",
+            "-copyts", "-noaccurate_seek", "-ss", "9.000000", "-itsoffset", "-11.999999", "-vn", "-i", "in.mp4"], seeked.Inputs);
+        Assert.Contains("[1:a:0]asplit=2[as0][as1];", seeked.Filter);
+        Assert.Contains("[vs1]trim=start_pts=307200:end_pts=460800,settb=AVTB,setpts=(PTS-(STARTPTS-(round((STARTPTS*TB-20)*30/2)", seeked.Filter);
         // The pause: black and silence as long as the part played.
         Assert.Contains("color=c=black:s=1920x1080:r=30:d=2,setsar=1,format=yuv420p[v1]", filter);
         Assert.Contains("anullsrc=r=48000:cl=stereo,atrim=duration=2[a1]", filter);
@@ -415,17 +466,84 @@ public class ClipTests(EngineFixture fx) : IClassFixture<EngineFixture>
     }
 
     [Fact]
+    public void A_clip_of_a_video_faster_than_its_rate_places_each_parts_first_frame_for_the_video()
+    {
+        // 240 frames a second, encoded at 120: two frames come in each picture, and the first is put a quarter into it.
+        var fast = new MediaInfo(TimeSpan.FromSeconds(60), new VideoStreamInfo(1920, 1080, 1, 0, 240, "h264", "yuv420p"), null, null);
+        var args = MediaEncoding.ClipEditArguments("in.mp4", "out.mp4", "mp4", ClipEdit.Of(new ClipRange(5, 9)), new MediaOptions(), fast);
+
+        Assert.Contains("*120/1)+0.25)*1/(120*TB))", After(args, "-filter_complex"));
+    }
+
+    [Fact]
     public void The_preview_plays_small_raw_pictures_and_the_sound_as_wav()
     {
         var pictures = MediaEncoding.ClipPreviewVideo("in.mp4", Parts(), Hd, 360, 25, out var width, out var height);
         Assert.Equal((640, 360), (width, height));
         Assert.Equal(("rawvideo", "bgra"), (After(pictures, "-f"), After(pictures, "-pix_fmt")));
         Assert.Contains("format=bgra", After(pictures, "-filter_complex"));
+        // 29.97 frames a second in 25 pictures: the first frame put far enough into its picture that the next isn't.
+        Assert.Contains("(STARTPTS-(round((STARTPTS*TB-0)*25/1)+0.083)*1/(25*TB))", After(pictures, "-filter_complex"));
         Assert.Equal("pipe:1", pictures[^1]);
 
         var sound = MediaEncoding.ClipPreviewAudio("in.mp4", Parts(), Hd);
         Assert.Equal("[a]", After(sound, "-map"));
         Assert.Equal("wav", After(sound, "-f"));
+    }
+
+    /// <summary>
+    /// <paramref name="count"/> parts of a tenth of a second and a bit, with a short gap between them (a part shorter
+    /// than <see cref="ClipRange.MinLength"/> would be dropped).
+    /// </summary>
+    private static ClipEdit ManyParts(int count) => new()
+    {
+        Parts = [.. Enumerable.Range(0, count).Select(i => new ClipPart { Start = i * 0.11, End = i * 0.11 + 0.101 })],
+    };
+
+    [Fact]
+    public void A_long_edit_puts_its_graph_into_a_file_on_windows_and_a_short_one_stays_inline()
+    {
+        // #2031: about 390 characters a part, and Windows refuses a command line over 32,767. Linux and macOS keep it
+        // on the command line, where an FFmpeg before 7.0 can read it (#2054).
+        var work = Path.Combine(Path.GetTempPath(), "filee-tests", Guid.NewGuid().ToString("N")[..8]);
+        try
+        {
+            var edit = ManyParts(100);
+            var lists = new[]
+            {
+                MediaEncoding.ClipEditArguments("in.mp4", "out.mp4", "mp4", edit, new MediaOptions(), Movie, workDirectory: work),
+                MediaEncoding.ClipSoundArguments("in.mp3", "out.mp3", "mp3", edit, new MediaOptions(), Song, workDirectory: work),
+                MediaEncoding.ClipPreviewVideo("in.mp4", edit, Hd, 360, 25, out _, out _, workDirectory: work),
+                MediaEncoding.ClipPreviewAudio("in.mp4", edit, Hd, workDirectory: work),
+            };
+            if (!OperatingSystem.IsWindows())
+            {
+                Assert.All(lists, args => Assert.Matches(@"\[[va]s?99\]", After(args, "-filter_complex")));
+                Assert.False(Directory.Exists(work));
+                return;
+            }
+            foreach (var args in lists)
+            {
+                Assert.DoesNotContain("-filter_complex", args);
+                var file = After(args, "-/filter_complex");
+                Assert.Equal(work, Path.GetDirectoryName(file));
+                var graph = File.ReadAllText(file);
+                Assert.Matches(@"\[[va]s?99\]", graph); // the last part's chain
+                Assert.True(graph.Length > MediaEncoding.MaxInlineGraph);
+                Assert.True(string.Join(' ', args).Length < 2000);
+            }
+            Assert.True(File.ReadAllText(After(lists[0], "-/filter_complex")).Length > 32767);
+
+            var inline = MediaEncoding.ClipEditArguments("in.mp4", "out.mp4", "mp4", Parts(), new MediaOptions(), Movie, workDirectory: work);
+            Assert.DoesNotContain("-/filter_complex", inline);
+            Assert.Contains("[0:V:0]split=2", After(inline, "-filter_complex"));
+            Assert.Equal(4, Directory.GetFiles(work).Length);
+        }
+        finally
+        {
+            if (Directory.Exists(work))
+                Directory.Delete(work, recursive: true);
+        }
     }
 
     [Fact]
@@ -443,7 +561,7 @@ public class ClipTests(EngineFixture fx) : IClassFixture<EngineFixture>
         var args = ClipPreview.SilenceArguments("in.mp4", 60, 70);
         Assert.Equal("0:a:0", After(args, "-map"));
         Assert.Equal("0:a:1", After(ClipPreview.SilenceArguments("in.mp4", 60, 70, audioTrack: 1), "-map"));
-        Assert.Equal("60.000", After(args, "-ss"));
+        Assert.Equal("60.000000", After(args, "-ss"));
         Assert.StartsWith("silencedetect=noise=-35dB:d=0.4", After(args, "-af"));
     }
 
@@ -483,6 +601,26 @@ public class ClipTests(EngineFixture fx) : IClassFixture<EngineFixture>
         // 2 s + a 1 s pause + 2 s of video at double speed.
         Assert.InRange(probed.Duration, 3.9, 4.15);
         Assert.InRange(probed.Frames, 98, 102);
+    }
+
+    [Fact]
+    public async Task An_edit_of_ninety_parts_is_cut_with_its_graph_in_a_file()
+    {
+        SkipUnlessInstalled();
+        var source = await MakeVideoAsync(fx.NewFolder(), "parts.mp4");
+        var edit = ManyParts(90);
+        // Long enough to go into a file on Windows (#2031); Linux and macOS keep it on the command line (#2054).
+        Assert.True(MediaEncoding.ClipGraphOf(source, edit, audio: true, 320, 240, "25", frameRate: 25).Filter.Length > MediaEncoding.MaxInlineGraph);
+        var tool = BuiltInData.CreatePresets().Single(p => p.Id == "tool-clip");
+
+        var job = await fx.ConvertAsync([source], ClipTool.ConversionOf(tool, "mp4", edit));
+
+        Assert.True(job.State == JobState.Completed, string.Join("; ", job.Files.Select(f => $"{f.ErrorKey} {f.ErrorDetail}")));
+        var probed = await ProbeAsync(Assert.Single(job.Outputs));
+        Assert.Equal(("h264", "aac"), (probed.VideoCodec, probed.AudioCodec));
+        // Every part of 0.101 s takes whole frames: 3 at 25 a second, 270 in all.
+        Assert.InRange(probed.Frames, 266, 274);
+        Assert.InRange(probed.Duration, 10.6, 11);
     }
 
     [Fact]
@@ -673,10 +811,11 @@ public class ClipTests(EngineFixture fx) : IClassFixture<EngineFixture>
         edit.Music = new ClipMusic { Path = "song.mp3", Offset = 2.5, From = 30, Length = 100, Volume = 0.5 };
         var graph = MediaEncoding.ClipGraphOf("in.mp4", edit, audio: true, 1920, 1080, "30");
 
-        Assert.Equal(["-ss", "10.000", "-to", "40.000", "-i", "in.mp4", "-ss", "30.000", "-i", "song.mp3"], graph.Inputs);
+        Assert.Equal(["-ss", "10.000000", "-i", "in.mp4", "-ss", "30.000000", "-i", "song.mp3"], graph.Inputs);
         Assert.True(graph.HasAudio);
         var filter = graph.Filter;
-        Assert.Contains("[as0]atrim=start=0:end=10,asetpts=PTS-STARTPTS,volume=0,", filter); // muted: silent, still there
+        // Muted: silent, still there.
+        Assert.Contains("[as0]atrim=start=0:end=9.999999,asetpts=PTS-0/TB,volume=0,", filter);
         // 17 s of clip, from 2.5 s: 14.5 s of music, faded a second at its ends, 2.5 s late.
         Assert.Contains("[1:a:0]atrim=duration=14.5,asetpts=PTS-STARTPTS,volume=0.5,afade=t=in:st=0:d=1,afade=t=out:st=13.5:d=1,adelay=2500:all=1,", filter);
         var nextTrack = MediaEncoding.ClipGraphOf("in.mp4", edit, audio: true, 1920, 1080, "30", musicTrack: 1).Filter;
@@ -684,24 +823,220 @@ public class ClipTests(EngineFixture fx) : IClassFixture<EngineFixture>
         Assert.DoesNotContain("[1:a:0]", nextTrack);
         Assert.Contains("[ac][m]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[am]", filter);
         Assert.EndsWith("[am]afade=t=in:st=0:d=1,afade=t=out:st=15:d=2[a]", filter);
+        // From a key frame, the video's sound comes after the music, which stays input 1 (#2096).
+        var key = new SeekPoint(9, 2, 10, 10, (1, 15360));
+        var seeked = MediaEncoding.ClipGraphOf("in.mp4", edit, audio: true, 1920, 1080, "30", seek: key);
+        Assert.Equal(3, seeked.Inputs.Count(a => a == "-i"));
+        Assert.Equal(["-vn", "-i", "in.mp4"], seeked.Inputs.TakeLast(3));
+        Assert.Contains("[2:a:0]asplit=2[as0][as1];", seeked.Filter);
+        Assert.Contains("[1:a:0]atrim=duration=14.5", seeked.Filter);
 
         // Without the video's sound the music plays over silence; "Remove audio" leaves it out too.
         var silentVideo = MediaEncoding.ClipGraphOf("in.mp4", edit, audio: false, 1920, 1080, "30");
         Assert.True(silentVideo.HasAudio);
         Assert.Contains("anullsrc=r=48000:cl=stereo,atrim=duration=17[ac]", silentVideo.Filter);
-        var removed = MediaEncoding.ClipEditArguments("in.mp4", "out.mp4", "mp4", edit, new MediaOptions { RemoveAudio = true }, Movie);
+        var removed = MediaEncoding.ClipEditArguments("in.mp4", "out.mp4", "mp4", edit, new MediaOptions { RemoveAudio = true }, Movie, seek: key);
         Assert.Contains("-an", removed);
+        Assert.Single(removed, a => a == "-i");
         Assert.DoesNotContain("song.mp3", removed);
         // The preview plays the music too, also of a video without sound.
         Assert.Contains("song.mp3", MediaEncoding.ClipPreviewAudio("in.mp4", edit, Hd, hasAudio: false));
         // Its pictures leave the music out: FFmpeg refuses a graph with a sound output nothing takes.
-        var pictures = MediaEncoding.ClipPreviewVideo("in.mp4", edit, Hd, 360, 25, out _, out _);
+        var pictures = MediaEncoding.ClipPreviewVideo("in.mp4", edit, Hd, 360, 25, out _, out _, seek: key);
         Assert.DoesNotContain("song.mp3", pictures);
+        Assert.Single(pictures, a => a == "-i");
         var pictureFilter = After(pictures, "-filter_complex");
         Assert.DoesNotContain("[1:a", pictureFilter);
         Assert.DoesNotContain("amix", pictureFilter);
         Assert.DoesNotContain("[a]", pictureFilter);
         Assert.Equal("[v]", After(pictures, "-map"));
+    }
+
+    [Fact]
+    public void Music_that_loops_is_read_again_and_again_until_the_clip_ends()
+    {
+        // #1432: a 5 s song from 2.5 s into the 17 s clip plays for the 14.5 s left, read over and over.
+        var edit = Parts();
+        edit.Music = new ClipMusic { Path = "song.mp3", Offset = 2.5, From = 3, Length = 5, Volume = 0.5, Loop = true };
+        var graph = MediaEncoding.ClipGraphOf("in.mp4", edit, audio: true, 1920, 1080, "30");
+
+        Assert.Equal(["-ss", "10.000000", "-i", "in.mp4", "-stream_loop", "-1", "-i", "song.mp3"], graph.Inputs);
+        // The first pass starts 3 s into the song (each later one at its start), and it fades out with the clip.
+        Assert.Contains("[1:a:0]atrim=start=3:duration=14.5,asetpts=PTS-STARTPTS,volume=0.5,afade=t=in:st=0:d=1,afade=t=out:st=13.5:d=1,adelay=2500:all=1,", graph.Filter);
+
+        // Off, the song plays once: 2 s of it are left from 3 s on.
+        edit.Music.Loop = false;
+        var once = MediaEncoding.ClipGraphOf("in.mp4", edit, audio: true, 1920, 1080, "30");
+        Assert.Equal(["-ss", "10.000000", "-i", "in.mp4", "-ss", "3.000000", "-i", "song.mp3"], once.Inputs);
+        Assert.Contains("[1:a:0]atrim=duration=2,", once.Filter);
+    }
+
+    [Fact]
+    public async Task Music_that_loops_sounds_to_the_end_of_a_longer_clip()
+    {
+        SkipUnlessInstalled();
+        var folder = fx.NewFolder();
+        var source = await MakeVideoAsync(folder, "silent.mp4", "-c:v", "libx264", "-g", "25", "-pix_fmt", "yuv420p", "-an");
+        var song = Path.Combine(folder, "song.wav");
+        var made = await ProcessRunner.RunAsync(Tools!.Value.Ffmpeg,
+            ["-hide_banner", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=2", "-ac", "2", song],
+            TimeSpan.FromMinutes(1), CancellationToken.None);
+        Assert.True(made.ExitCode == 0, made.StandardError);
+        var tool = BuiltInData.CreatePresets().Single(p => p.Id == "tool-clip");
+
+        async Task<float[]> LoudnessAsync(bool loop)
+        {
+            var edit = ClipEdit.Of(new ClipRange(1, 7));
+            edit.Music = new ClipMusic { Path = song, Length = 2, Volume = 1, Fade = false, Loop = loop };
+            var job = await fx.ConvertAsync([source], ClipTool.ConversionOf(tool, "mp4", edit));
+            Assert.True(job.State == JobState.Completed, string.Join("; ", job.Files.Select(f => $"{f.ErrorKey} {f.ErrorDetail}")));
+            var output = Assert.Single(job.Outputs);
+            Assert.InRange((await ProbeAsync(output)).Duration, 5.9, 6.15);
+            return await ClipPreview.ReadLoudnessAsync(output, 6, 12, folder, CancellationToken.None);
+        }
+
+        // 6 s of a silent video: the 2 s song sounds in every half second when it loops, and only in the first 2 s once.
+        var looped = await LoudnessAsync(loop: true);
+        Assert.True(looped.All(l => l > 0.5f), string.Join(", ", looped));
+        var once = await LoudnessAsync(loop: false);
+        Assert.True(once[1] > 0.5f && once[^2] < 0.05f, string.Join(", ", once));
+    }
+
+    [Fact]
+    public void Music_playlist_joins_songs_in_order_and_prepares_one_flac_when_looping()
+    {
+        // #1432: several songs one after another on A2, without looping.
+        var edit = Parts(); // 17 s clip
+        edit.Music = new ClipMusic
+        {
+            Offset = 2.5,
+            From = 1,
+            Volume = 0.5,
+            Songs = [new ClipSong { Path = "a.mp3", Length = 4 }, new ClipSong { Path = "b.flac", Length = 5 }],
+        };
+        var (sources, prepare) = MediaEncoding.PlanClipMusic(edit, [("a.mp3", 0), ("b.flac", 1)], "work/music.flac");
+        Assert.Null(prepare);
+        Assert.Equal([("a.mp3", 0), ("b.flac", 1)], sources);
+
+        var graph = MediaEncoding.ClipGraphOf("in.mp4", edit, audio: true, 1920, 1080, "30", musicSources: sources);
+        Assert.Equal(["-ss", "10.000000", "-i", "in.mp4", "-i", "a.mp3", "-i", "b.flac"], graph.Inputs);
+        Assert.Contains("[1:a:0]aresample=48000", graph.Filter);
+        Assert.Contains("[2:a:1]aresample=48000", graph.Filter);
+        // With the file's own times the video's sound is read on its own after the songs (#2096), which keep 1 and 2.
+        var seeked = MediaEncoding.ClipGraphOf("in.mp4", edit, audio: true, 1920, 1080, "30", musicSources: sources,
+            seek: new SeekPoint(9, 2, 10, 10, (1, 15360)));
+        Assert.Equal(["-vn", "-i", "in.mp4"], seeked.Inputs.TakeLast(3));
+        Assert.Contains("[3:a:0]asplit=2[as0][as1];", seeked.Filter);
+        Assert.Contains("[1:a:0]aresample=48000", seeked.Filter);
+        Assert.Contains("[2:a:1]aresample=48000", seeked.Filter);
+        // 9 s total from 1 s on -> 8 s left (< 14.5 s remaining in clip), faded and delayed by 2.5 s.
+        Assert.Contains("[m0][m1]concat=n=2:v=0:a=1,atrim=start=1:duration=8,asetpts=PTS-STARTPTS,volume=0.5,afade=t=in:st=0:d=1,afade=t=out:st=7:d=1,adelay=2500:all=1,", graph.Filter);
+
+        // With Loop music on, songs shorter than the clip become one FLAC that repeats with -stream_loop -1.
+        edit.Music.Loop = true;
+        var (loopSources, loopPrepare) = MediaEncoding.PlanClipMusic(edit, [("a.mp3", 0), ("b.flac", 1)], "work/music.flac");
+        Assert.NotNull(loopPrepare);
+        Assert.Equal("work/music.flac", loopPrepare[^1]);
+        Assert.Equal("flac", After(loopPrepare, "-c:a"));
+        Assert.Contains("[m0][m1]concat=n=2:v=0:a=1[a]", After(loopPrepare, "-filter_complex"));
+        Assert.Equal([("work/music.flac", 0)], loopSources);
+
+        var looped = MediaEncoding.ClipGraphOf("in.mp4", edit, audio: true, 1920, 1080, "30", musicSources: loopSources);
+        Assert.Equal(["-ss", "10.000000", "-i", "in.mp4", "-stream_loop", "-1", "-i", "work/music.flac"], looped.Inputs);
+        Assert.Contains("[1:a:0]atrim=start=1:duration=14.5,asetpts=PTS-STARTPTS,volume=0.5,afade=t=in:st=0:d=1,afade=t=out:st=13.5:d=1,adelay=2500:all=1,", looped.Filter);
+
+        // Songs already longer than the clip need no FLAC even with Loop on.
+        edit.Music.Songs = [new ClipSong { Path = "a.mp3", Length = 10 }, new ClipSong { Path = "b.flac", Length = 10 }];
+        var (_, noPrepare) = MediaEncoding.PlanClipMusic(edit, [("a.mp3", 0), ("b.flac", 1)], "work/music.flac");
+        Assert.Null(noPrepare);
+    }
+
+    [Fact]
+    public async Task Music_playlist_of_two_and_three_songs_plays_in_order_loops_fades_and_refuses_missing_song()
+    {
+        SkipUnlessInstalled();
+        var folder = fx.NewFolder();
+        var source = await MakeVideoAsync(folder, "silent.mp4", "-c:v", "libx264", "-g", "25", "-pix_fmt", "yuv420p", "-an");
+        var tool = BuiltInData.CreatePresets().Single(p => p.Id == "tool-clip");
+
+        async Task<string> MakeSongAsync(string name, int freq, double volume)
+        {
+            var path = Path.Combine(folder, name);
+            var made = await ProcessRunner.RunAsync(Tools!.Value.Ffmpeg,
+                ["-hide_banner", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i",
+                    $"sine=frequency={freq}:sample_rate=48000:duration=1", "-af", $"volume={volume.ToString(CultureInfo.InvariantCulture)}", "-ac", "2", path],
+                TimeSpan.FromMinutes(1), CancellationToken.None);
+            Assert.True(made.ExitCode == 0, made.StandardError);
+            return path;
+        }
+
+        var loud = await MakeSongAsync("loud.wav", 440, 1.0);
+        var quiet = await MakeSongAsync("quiet.wav", 660, 0.12);
+        var mid = await MakeSongAsync("mid.wav", 880, 0.55);
+
+        // 1) Two songs (loud 1 s, quiet 1 s) with loop off under a 6 s silent clip:
+        //    output length equals the clip (6 s), songs play in order, music stops after 2 s.
+        var twoEdit = ClipEdit.Of(new ClipRange(1, 7));
+        twoEdit.Music = new ClipMusic
+        {
+            Volume = 1,
+            Fade = false,
+            Loop = false,
+            Songs = [new ClipSong { Path = loud, Length = 1 }, new ClipSong { Path = quiet, Length = 1 }],
+        };
+        var twoJob = await fx.ConvertAsync([source], ClipTool.ConversionOf(tool, "mp4", twoEdit));
+        Assert.True(twoJob.State == JobState.Completed, string.Join("; ", twoJob.Files.Select(f => $"{f.ErrorKey} {f.ErrorDetail}")));
+        var twoOut = Assert.Single(twoJob.Outputs);
+        Assert.InRange((await ProbeAsync(twoOut)).Duration, 5.9, 6.15);
+        var twoLevels = await ClipPreview.ReadLoudnessAsync(twoOut, 6, 12, folder, CancellationToken.None);
+        Assert.True(twoLevels[0] > 0.7f && twoLevels[1] > 0.7f, string.Join(", ", twoLevels));
+        Assert.True(twoLevels[2] is > 0.05f and < 0.35f && twoLevels[3] is > 0.05f and < 0.35f, string.Join(", ", twoLevels));
+        Assert.True(twoLevels[6] < 0.05f && twoLevels[10] < 0.05f, string.Join(", ", twoLevels));
+
+        // 2) Three songs (loud 1 s, quiet 1 s, mid 1 s = 3 s total) with loop on and fade on under a 6 s clip:
+        //    repeats the whole 3-song list in order and fades out at the clip's end.
+        var threeEdit = ClipEdit.Of(new ClipRange(1, 7));
+        threeEdit.Music = new ClipMusic
+        {
+            Volume = 1,
+            Fade = true,
+            Loop = true,
+            Songs =
+            [
+                new ClipSong { Path = loud, Length = 1 },
+                new ClipSong { Path = quiet, Length = 1 },
+                new ClipSong { Path = mid, Length = 1 },
+            ],
+        };
+        var threeJob = await fx.ConvertAsync([source], ClipTool.ConversionOf(tool, "mp4", threeEdit));
+        Assert.True(threeJob.State == JobState.Completed, string.Join("; ", threeJob.Files.Select(f => $"{f.ErrorKey} {f.ErrorDetail}")));
+        var threeOut = Assert.Single(threeJob.Outputs);
+        Assert.InRange((await ProbeAsync(threeOut)).Duration, 5.9, 6.15);
+        // 30 steps over 6 s -> 0.2 s per bin:
+        //   0..1 s (bins 0..4): loud (fading in), 1..2 s (5..9): quiet, 2..3 s (10..14): mid,
+        //   3..4 s (15..19): loud again, 4..5 s (20..24): quiet again, 5..6 s (25..29): mid fading out.
+        var threeLevels = await ClipPreview.ReadLoudnessAsync(threeOut, 6, 30, folder, CancellationToken.None);
+        Assert.True(threeLevels[16] > 0.7f, $"2nd pass loud missing: {string.Join(", ", threeLevels)}");
+        Assert.True(threeLevels[22] is > 0.05f and < 0.35f, $"2nd pass quiet wrong: {string.Join(", ", threeLevels)}");
+        Assert.True(threeLevels[12] > threeLevels[22] * 2, $"mid should be louder than quiet: {string.Join(", ", threeLevels)}");
+        Assert.True(threeLevels[25] > threeLevels[29] * 2, $"fade-out missing at end: {string.Join(", ", threeLevels)}");
+
+        // 3) A missing song in the list is refused (both without loop and with loop).
+        var missing = Path.Combine(folder, "does-not-exist.wav");
+        foreach (var loop in new[] { false, true })
+        {
+            var badEdit = ClipEdit.Of(new ClipRange(1, 7));
+            badEdit.Music = new ClipMusic
+            {
+                Volume = 1,
+                Fade = false,
+                Loop = loop,
+                Songs = [new ClipSong { Path = loud, Length = 1 }, new ClipSong { Path = missing, Length = 1 }],
+            };
+            var badJob = await fx.ConvertAsync([source], ClipTool.ConversionOf(tool, "mp4", badEdit));
+            Assert.Equal(JobState.Failed, badJob.State);
+            Assert.Empty(badJob.Outputs);
+        }
     }
 
     [Fact]
@@ -833,6 +1168,203 @@ public class ClipTests(EngineFixture fx) : IClassFixture<EngineFixture>
         Assert.InRange(new FileInfo(wav).Length, 3 * 48000 * 4 * 0.95, 3 * 48000 * 4 * 1.05);
     }
 
+    // ───────────────────────── Sound that ends before the picture (#2029) ─────────────────────────
+
+    /// <summary>The 10-second test video with its tone cut to end at 1.5 s, while its picture goes on.</summary>
+    private static Task<string> MakeSoundEndsEarlyAsync(string folder) =>
+        MakeVideoAsync(folder, "sound-ends-early.mp4", "-c:v", "libx264", "-g", "25", "-pix_fmt", "yuv420p", "-c:a", "aac", "-af", "atrim=end=1.5");
+
+    /// <summary>
+    /// The edits of #2029, on a video whose sound ends at 1.5 s: none is a plain cut, so each goes through the filter
+    /// graph (fast and exact alike).
+    /// </summary>
+    private static ClipEdit AfterTheSound(string edit) => edit switch
+    {
+        "volume" => new ClipEdit { Parts = [new ClipPart { Start = 2.5, End = 3, Volume = 0.9 }] },
+        "speed" => new ClipEdit { Parts = [new ClipPart { Start = 2.5, End = 3.5, Speed = 2 }] },
+        "slow" => new ClipEdit { Parts = [new ClipPart { Start = 2.5, End = 3, Speed = 0.5 }] },
+        "muted" => new ClipEdit { Parts = [new ClipPart { Start = 2.5, End = 3, Muted = true }] },
+        "fade" => new ClipEdit { Parts = [new ClipPart { Start = 2.5, End = 3 }], FadeIn = 0.2 },
+        "two after" => new ClipEdit { Parts = [new ClipPart { Start = 2.5, End = 3, Volume = 0.9 }, new ClipPart { Start = 3, End = 3.5 }] },
+        "sound then after" => new ClipEdit { Parts = [new ClipPart { Start = 0.5, End = 1, Volume = 0.9 }, new ClipPart { Start = 2.5, End = 3 }] },
+        "across the end" => new ClipEdit { Parts = [new ClipPart { Start = 1, End = 2, Volume = 0.9 }] },
+        _ => throw new ArgumentOutOfRangeException(nameof(edit)),
+    };
+
+    [Theory]
+    [InlineData("volume")]
+    [InlineData("speed")]
+    [InlineData("slow")]
+    [InlineData("muted")]
+    [InlineData("fade")]
+    [InlineData("two after")]
+    [InlineData("sound then after")]
+    [InlineData("across the end")]
+    public async Task A_clip_where_the_videos_sound_has_ended_is_silent_to_its_end(string edit)
+    {
+        SkipUnlessInstalled();
+        var source = await MakeSoundEndsEarlyAsync(fx.NewFolder());
+        var clip = AfterTheSound(edit);
+
+        // FFmpeg failed with "received no packets" when no part had any of the video's sound (#2029).
+        var (_, output) = await CutAsync(source, "mp4", clip);
+
+        var probed = await ProbeAsync(output);
+        Assert.Equal(("h264", "aac"), (probed.VideoCodec, probed.AudioCodec));
+        Assert.InRange(probed.Duration, clip.Length - 0.05, clip.Length + 0.1);
+        // The sound lasts as long as the picture, silent where the video has none: it stopped where the sound did.
+        Assert.InRange(probed.SoundDuration, clip.Length - 0.05, clip.Length + 0.1);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task A_clip_of_a_video_whose_sound_starts_late_keeps_its_length(int parts)
+    {
+        SkipUnlessInstalled();
+        // The tone starts half a second after the picture, as in many camera and MPEG-TS recordings.
+        var source = await MakeVideoAsync(fx.NewFolder(), "sound-starts-late.mp4", "-c:v", "libx264", "-g", "25", "-pix_fmt", "yuv420p", "-c:a", "aac",
+            "-af", "asetpts=PTS+0.5/TB");
+        var edit = new ClipEdit { Parts = [new ClipPart { Start = 0, End = 1, Volume = 0.9 }] };
+        if (parts == 2)
+            edit.Parts.Add(new ClipPart { Start = 2, End = 3 });
+
+        var (_, output) = await CutAsync(source, "mp4", edit);
+
+        // Silence counted in samples, not time, made up the half second the sound was missing after the part's end:
+        // the clip ran long, and the next part's picture waited on a frozen frame.
+        var probed = await ProbeAsync(output);
+        Assert.InRange(probed.Duration, edit.Length - 0.05, edit.Length + 0.1);
+        Assert.InRange(probed.Frames, edit.Length * 25 - 1, edit.Length * 25 + 1);
+    }
+
+    [Fact]
+    public async Task Music_plays_under_a_clip_where_the_videos_sound_has_ended()
+    {
+        SkipUnlessInstalled();
+        var folder = fx.NewFolder();
+        var source = await MakeSoundEndsEarlyAsync(folder);
+        var song = await MakeSoundAsync(folder, "song.wav", 4);
+        var edit = new ClipEdit
+        {
+            Parts = [new ClipPart { Start = 2.5, End = 3.5, Volume = 0.9 }],
+            Music = new ClipMusic { Path = song, Length = 4, Volume = 1, Fade = false },
+        };
+        // FFmpeg waited for ever on the video's sound, which had none, to mix the music under it.
+        var (_, output) = await CutAsync(source, "mp4", edit);
+
+        Assert.InRange((await ProbeAsync(output)).SoundDuration, 0.95, 1.1);
+        // The music sounds to the clip's end.
+        var loudness = await ClipPreview.ReadLoudnessAsync(output, 1, 4, folder, CancellationToken.None);
+        Assert.True(loudness.All(l => l > 0.3f), string.Join(", ", loudness));
+    }
+
+    [Theory]
+    [InlineData("volume")]
+    [InlineData("speed")]
+    [InlineData("two after")]
+    public async Task The_preview_plays_silence_where_the_videos_sound_has_ended(string edit)
+    {
+        SkipUnlessInstalled();
+        var folder = fx.NewFolder();
+        var source = await MakeSoundEndsEarlyAsync(folder);
+        var info = await MediaInfo.ProbeAsync(Tools!.Value.Ffprobe, source, CancellationToken.None);
+        var clip = AfterTheSound(edit).Clamped(info.Duration?.TotalSeconds);
+        // Read from the key frame the clip window finds, as it plays.
+        var seek = await KeyFrames.FindAsync(Tools.Value.Ffprobe, source, clip.Start, CancellationToken.None);
+        var args = await ClipPreview.PreviewSoundArgumentsAsync(Tools.Value.Ffprobe, source, clip, info.Video!, info.Audio, CancellationToken.None, seek);
+        Assert.Contains("-copyts", args);
+        var wav = Path.Combine(folder, "sound.wav");
+        args[^1] = wav;
+
+        var result = await ProcessRunner.RunAsync(Tools.Value.Ffmpeg, args, TimeSpan.FromMinutes(1), CancellationToken.None);
+
+        Assert.True(result.ExitCode == 0, result.StandardError);
+        // 48 kHz, 16-bit stereo: 192,000 bytes a second, as long as the clip.
+        Assert.InRange(new FileInfo(wav).Length, clip.Length * 192000 * 0.95, clip.Length * 192000 * 1.05);
+    }
+
+    [Theory]
+    [InlineData("volume")]
+    [InlineData("across the end")]
+    public async Task A_clip_where_the_videos_sound_has_ended_decodes_only_its_own_part_of_the_video(string edit)
+    {
+        SkipUnlessInstalled();
+        var folder = fx.NewFolder();
+        var source = await MakeSoundEndsEarlyAsync(folder);
+        var info = await MediaInfo.ProbeAsync(Tools!.Value.Ffprobe, source, CancellationToken.None);
+        var clip = AfterTheSound(edit).Clamped(info.Duration?.TotalSeconds);
+        var seek = await KeyFrames.FindAsync(Tools.Value.Ffprobe, source, clip.Start, CancellationToken.None);
+        var output = Path.Combine(folder, "clip.mp4");
+        var args = MediaEncoding.ClipEditArguments(source, output, "mp4", clip, new MediaOptions(), info, seek: seek);
+        // FFmpeg's count of what it read and decoded, given at the end at this level.
+        args[args.IndexOf("error")] = "verbose";
+
+        var result = await ProcessRunner.RunAsync(Tools.Value.Ffmpeg, args, TimeSpan.FromMinutes(2), CancellationToken.None);
+
+        Assert.True(result.ExitCode == 0, result.StandardError);
+        // FFmpeg learns a stream has ended only at the end of the file: waiting there for the sound, it decoded and
+        // held every picture to the end of the file (#2096), seconds and gigabytes for a long video. A part's pictures,
+        // from the key frame before it, are a few dozen.
+        var decoded = Regex.Matches(result.StandardError, @"\(video\): \d+ packets read \(\d+ bytes\); (\d+) frames decoded")
+            .Select(m => int.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture)).ToList();
+        Assert.NotEmpty(decoded);
+        Assert.True(decoded.Sum() < 100, $"{decoded.Sum()} pictures decoded for a clip of {clip.Length} s");
+        Assert.InRange((await ProbeAsync(output)).SoundDuration, clip.Length - 0.05, clip.Length + 0.1);
+    }
+
+    [Theory]
+    [InlineData(2.5, 3)]
+    [InlineData(1, 2)]
+    public async Task An_exact_clip_where_the_videos_sound_has_ended_decodes_only_its_own_part_of_the_video(double start, double end)
+    {
+        SkipUnlessInstalled();
+        var folder = fx.NewFolder();
+        var source = await MakeSoundEndsEarlyAsync(folder);
+        var info = await MediaInfo.ProbeAsync(Tools!.Value.Ffprobe, source, CancellationToken.None);
+        var clip = new ClipRange(start, end);
+        var seek = await KeyFrames.FindAsync(Tools.Value.Ffprobe, source, start, CancellationToken.None);
+        var output = Path.Combine(folder, "clip.mp4");
+        // One part with "Exact cut" on: trims, not the graph.
+        var args = MediaEncoding.Plan(source, output, "mp4", new MediaOptions(), info, folder, clip: clip, clipSeek: seek).Single().Arguments.ToList();
+        Assert.Equal(["-vn", "-i", source], args.Skip(args.LastIndexOf("-i") - 1).Take(3));
+        Assert.Equal("1:a:0", args[args.LastIndexOf("-map") + 1]);
+        args[args.IndexOf("error")] = "verbose";
+
+        var result = await ProcessRunner.RunAsync(Tools.Value.Ffmpeg, args, TimeSpan.FromMinutes(2), CancellationToken.None);
+
+        Assert.True(result.ExitCode == 0, result.StandardError[^Math.Min(2000, result.StandardError.Length)..]);
+        // As for a clip of parts (#2096): FFmpeg 6.1 decoded every picture to the end of the file for the sound.
+        var decoded = Regex.Matches(result.StandardError, @"\(video\): \d+ packets read \(\d+ bytes\); (\d+) frames decoded")
+            .Select(m => int.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture)).ToList();
+        Assert.NotEmpty(decoded);
+        Assert.True(decoded.Sum() < 100, $"{decoded.Sum()} pictures decoded for a clip of {clip.Length} s");
+        // The clip is as long as asked. Its sound isn't: an exact cut doesn't pad the sound past its end, as on main.
+        Assert.InRange((await ProbeAsync(output)).Duration, clip.Length - 0.05, clip.Length + 0.1);
+    }
+
+    [Theory]
+    [InlineData("mp4", false)]
+    [InlineData("ts", false)]
+    [InlineData("mp4", true)]
+    [InlineData("ts", true)]
+    public async Task A_clips_sound_keeps_its_place_under_the_pictures(string container, bool exact)
+    {
+        SkipUnlessInstalled();
+        // Silence, then a tone from 3.3 s. An MPEG-TS's times start at 1.4 s: its clip is read with the file's own.
+        var source = await MakeVideoAsync(fx.NewFolder(), "tone-at-3.3." + container, "-c:v", "libx264", "-g", "25", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-af", "adelay=3300:all=1,atrim=end=10");
+        // A part at 90 % goes through the graph; one left as it is, with "Exact cut" on, is cut by trims.
+        var edit = new ClipEdit { Parts = [new ClipPart { Start = 2.5, End = 4.5, Volume = exact ? 1 : 0.9 }] };
+
+        // The sound is read on its own (#2096), from the same point as the pictures.
+        var (_, output) = await CutAsync(source, "mp4", edit, exact);
+
+        // The tone starts 0.8 s into the clip: tenths of a second, silent before it and loud after.
+        var loudness = await ClipPreview.ReadLoudnessAsync(output, 2, 20, Path.GetDirectoryName(output)!, CancellationToken.None);
+        Assert.True(loudness[..7].All(l => l < 0.05f) && loudness[9..].All(l => l > 0.5f), string.Join(", ", loudness));
+    }
+
     // ───────────────────────── Sounds ─────────────────────────
 
     private static readonly MediaInfo Song = new(TimeSpan.FromMinutes(4), null, new AudioStreamInfo(2, 44100, "mp3"), null);
@@ -845,10 +1377,10 @@ public class ClipTests(EngineFixture fx) : IClassFixture<EngineFixture>
 
         var args = MediaEncoding.ClipSoundArguments("in.mp3", "out.mp3", "mp3", edit, new MediaOptions(), Song);
 
-        Assert.Equal("65.300", After(args, "-ss"));
-        Assert.Equal("95.300", After(args, "-to"));
+        Assert.Equal("65.300000", After(args, "-ss"));
         Assert.True(IndexOf(args, "-ss") < IndexOf(args, "-i"));
         var graph = After(args, "-filter_complex");
+        Assert.Contains("atrim=start=0:end=29.999999", graph); // the trim ends the sound at the clip's end
         Assert.Contains("[0:a:0]", graph);
         Assert.Contains("afade=t=out", graph);
         Assert.DoesNotContain("[0:V:0]", graph);
@@ -871,7 +1403,14 @@ public class ClipTests(EngineFixture fx) : IClassFixture<EngineFixture>
         Assert.Equal("aac", After(args, "-c:a"));
         Assert.Equal("ipod", After(args, "-f"));
         Assert.Equal("0:2", args[args.ToList().LastIndexOf("-map") + 1]);
+        Assert.Equal("copy", After(args, "-c:v"));
         Assert.Equal("attached_pic", After(args, "-disposition:v:0"));
+
+        var webpArgs = MediaEncoding.ClipSoundArguments("in.flac", "out.mp3", "mp3", ClipEdit.Of(new ClipRange(0, 20)), new MediaOptions(),
+            info with { CoverCodec = "webp" });
+        Assert.Equal("mjpeg", After(webpArgs, "-c:v"));
+        Assert.Equal("yuvj420p", After(webpArgs, "-pix_fmt"));
+        Assert.Equal("attached_pic", After(webpArgs, "-disposition:v:0"));
     }
 
     [Fact]

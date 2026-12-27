@@ -2,9 +2,10 @@
 // EPS/PS → PDF with pdfwrite; PDF → EPS/PS with eps2write/ps2write; EPS/PS → PNG with pngalpha, which keeps a
 // transparent background (through PDF the page would be drawn on white paper). Everything else (EPS → JPG,
 // SVG → EPS, …) is planned through PDF or PNG by the route planner. "Compress PDF" may also run a PDF through pdfwrite
-// (PdfSharpConverter calls CompressPdfAsync; there is no PDF → PDF edge here, so routes don't change), and
-// PdfiumConverter has CMYK pages rendered here for a CMYK JPG or TIFF (RenderCmykAsync). The job queue has every PDF a
-// PDF/A preset writes made PDF/A-2b here (ArchiveAsync), so PDF → PDF/A is the PDFsharp step followed by this one;
+// (PdfSharpConverter calls CompressPdfAsync, and GrayPdfAsync for a Grayscale preset; there is no PDF → PDF edge here,
+// so routes don't change), and PdfiumConverter has CMYK pages rendered here for a CMYK JPG or TIFF (RenderCmykAsync).
+// The job queue has every PDF a PDF/A preset writes made PDF/A-2b here (ArchiveAsync), so PDF → PDF/A is the PDFsharp
+// step followed by this one;
 // links and markup that don't say they print get a copy where they do first (PdfPrintableAnnotations), or PDF/A drops them.
 
 using System.Text;
@@ -120,42 +121,90 @@ public sealed class GhostscriptConverter : IConverter, IImageTransformer, IPdfAr
     }
 
     /// <summary>
+    /// Rewrites a PDF in gray (#1930) with pdfwrite: text stays text, vectors stay vectors, pictures become
+    /// /DeviceGray and annotations stay annotations. Pages are never turned into pictures.
+    /// </summary>
+    internal static async Task GrayPdfAsync(string gs, string input, string output, string workDirectory, CancellationToken cancellationToken,
+        IProgress<double>? progress = null)
+    {
+        var target = Path.Combine(NewScratch(workDirectory), "out.pdf");
+        List<string> args = ["-sDEVICE=pdfwrite", "-sColorConversionStrategy=Gray", "-dProcessColorModel=/DeviceGray", "-dAutoRotatePages=/None"];
+        await RunAsync(gs, args, target, input, cancellationToken, progress);
+        File.Move(target, output, overwrite: true);
+    }
+
+    /// <summary>
     /// PDF/A-2b for the job queue (<see cref="IPdfArchiver"/>): a PDF that already says it is PDF/A and wasn't changed
     /// since stays as it is, any other is rewritten by Ghostscript.
     /// </summary>
-    public async Task<bool> ArchiveAsync(string path, bool changed, string workDirectory, CancellationToken cancellationToken)
+    public async Task<PdfArchiveOutcome> ArchiveAsync(string path, bool changed, string workDirectory, CancellationToken cancellationToken)
     {
         if (!changed && DeclaresPdfA(path))
-            return true;
+            return PdfArchiveOutcome.Archived;
         if (Locate() is not { } gs)
-            return false;
-        await ConvertToPdfAAsync(gs, path, path, workDirectory, cancellationToken);
-        return true;
+            return PdfArchiveOutcome.NotArchived;
+        var hadFormFields = await ConvertToPdfAAsync(gs, path, path, workDirectory, cancellationToken);
+        return hadFormFields == true ? PdfArchiveOutcome.ArchivedWithoutFormFields : PdfArchiveOutcome.Archived;
     }
 
     /// <summary>
     /// Rewrites a PDF as PDF/A-2b. Colours become RGB to match the sRGB output intent the standard asks for, fonts are
     /// embedded, and what PDF/A doesn't allow is left out rather than the file refused (policy 1). A tagged PDF loses its
     /// tags (pdfwrite doesn't carry them), which part B doesn't need. Ghostscript reads a copy whose visible annotations
-    /// print (<see cref="PdfAInput"/>): PDF/A leaves out every annotation that doesn't.
+    /// print (<see cref="PdfAInput"/>): PDF/A leaves out every annotation that doesn't. Printing annotations of a type
+    /// that some of them have no appearance for are drawn into the page (<see cref="PreservedAnnotationTypes"/>).
     /// </summary>
-    internal static async Task ConvertToPdfAAsync(string gs, string input, string output, string workDirectory, CancellationToken cancellationToken)
+    /// <returns>Whether <paramref name="input"/> had form fields, which the PDF/A no longer has; null when that
+    /// couldn't be read.</returns>
+    internal static async Task<bool?> ConvertToPdfAAsync(string gs, string input, string output, string workDirectory, CancellationToken cancellationToken)
     {
         var scratch = NewScratch(workDirectory);
+        var prepared = PdfAInput(input, scratch, cancellationToken);
         var intent = Path.Combine(scratch, "pdfa.ps");
-        await File.WriteAllTextAsync(intent, OutputIntent(ColorProfiles.SRGB.ToByteArray()), Encoding.ASCII, cancellationToken);
+        var script = OutputIntent(ColorProfiles.SRGB.ToByteArray()) + PreserveAnnotations(PreservedAnnotationTypes(prepared.WithoutAppearance));
+        await File.WriteAllTextAsync(intent, script, Encoding.ASCII, cancellationToken);
         var target = Path.Combine(scratch, "out.pdf");
-        var source = PdfAInput(input, scratch, cancellationToken);
-        await RunAsync(gs, PdfAArguments(), target, source, cancellationToken, progress: null, prelude: intent);
+        await RunAsync(gs, PdfAArguments(), target, prepared.Copy ?? input, cancellationToken, progress: null, prelude: intent);
         File.Move(target, output, overwrite: true);
+        return prepared.HasFormFields;
     }
 
     /// <summary>
     /// What Ghostscript reads for PDF/A: the copy in <paramref name="folder"/> with annotations made to print, or
-    /// <paramref name="input"/> itself when none needed it or the copy couldn't be made.
+    /// <paramref name="input"/> itself (no copy) when none needed it or the copy couldn't be made.
     /// </summary>
-    internal static string PdfAInput(string input, string folder, CancellationToken cancellationToken) =>
-        Pdf.PdfPrintableAnnotations.Prepare(input, folder, cancellationToken) ?? input;
+    internal static Pdf.PdfAPreparation PdfAInput(string input, string folder, CancellationToken cancellationToken) =>
+        Pdf.PdfPrintableAnnotations.Prepare(input, folder, cancellationToken);
+
+    /// <summary>
+    /// The annotation types Ghostscript 10 keeps as annotations when it writes a PDF (its default; every other type is
+    /// drawn into the page or left out), measured with pdfwrite in PDF/A mode.
+    /// </summary>
+    internal static readonly IReadOnlyList<string> DefaultPreservedAnnotationTypes =
+    [
+        "/Text", "/Link", "/FreeText", "/Line", "/Square", "/Circle", "/PolyLine", "/Highlight", "/Underline", "/Squiggly",
+        "/StrikeOut", "/Stamp", "/Ink", "/FileAttachment", "/Sound", "/Movie", "/TrapNet",
+    ];
+
+    /// <summary>
+    /// The annotation types Ghostscript should keep for PDF/A: its default ones but those that some printing annotation
+    /// has no appearance stream for (#1566), so annotations of those types are drawn into the page with their look
+    /// instead of copied without the appearance PDF/A wants. Null when Ghostscript's default can stay. Flattening goes by
+    /// type, so an annotation with an appearance is drawn too when another of its type has none: it keeps its look and
+    /// loses only what it does as an annotation.
+    /// </summary>
+    internal static IReadOnlyList<string>? PreservedAnnotationTypes(IReadOnlySet<string> withoutAppearance) =>
+        DefaultPreservedAnnotationTypes.Any(withoutAppearance.Contains)
+            ? [.. DefaultPreservedAnnotationTypes.Where(type => !withoutAppearance.Contains(type))]
+            : null;
+
+    /// <summary>
+    /// PostScript that sets the annotation types Ghostscript keeps (pdfwrite's <c>PreserveAnnotTypes</c>), for the end of
+    /// the PDF/A prelude; "" for its default. Only names from <see cref="DefaultPreservedAnnotationTypes"/> come here,
+    /// never one read from the PDF.
+    /// </summary>
+    internal static string PreserveAnnotations(IReadOnlyList<string>? types) =>
+        types is null ? "" : $"/PreserveAnnotTypes [{string.Join(' ', types)}] def\n";
 
     internal static List<string> PdfAArguments() =>
         ["-sDEVICE=pdfwrite", "-dPDFA=2", "-dPDFACompatibilityPolicy=1", "-sColorConversionStrategy=RGB", "-dAutoRotatePages=/None"];
@@ -190,6 +239,7 @@ public sealed class GhostscriptConverter : IConverter, IImageTransformer, IPdfAr
     {
         try
         {
+            Pdf.PdfPreflight.Check(path);
             using var document = PdfReader.Open(path, PdfDocumentOpenMode.Import);
             if (document.Internals.Catalog.Elements.GetDictionary("/Metadata")?.Stream?.UnfilteredValue is not { } xmp)
                 return false;
@@ -205,8 +255,9 @@ public sealed class GhostscriptConverter : IConverter, IImageTransformer, IPdfAr
     /// Renders PDF pages to 8-bit CMYK TIFFs (tiff32nc), one per page in page order, for
     /// <see cref="Pdf.PdfiumConverter"/>, which renders RGB only. DeviceCMYK colours keep the numbers the document
     /// gives them: Ghostscript's default CMYK profile is both their source and the output, so nothing is converted.
-    /// With <paramref name="profile"/> (the document's CMYK output intent) that profile takes both places instead, and
-    /// RGB or ICC-based content is converted into it. Pages are cut to the crop box, as PDFium does.
+    /// With <paramref name="profile"/> (the document's CMYK output intent or the one CMYK ICC profile its ICCBased
+    /// colours embed) that profile takes both places instead, and RGB or other ICC-based content is converted into
+    /// it. Pages are cut to the crop box, as PDFium does.
     /// </summary>
     /// <param name="pages">Zero-based pages, or null for every page.</param>
     internal static async Task<IReadOnlyList<string>> RenderCmykAsync(string gs, string input, IReadOnlyList<int>? pages, int dpi,
@@ -307,13 +358,15 @@ public sealed class GhostscriptConverter : IConverter, IImageTransformer, IPdfAr
 
         var (format, extension) = ImageEncoder.OutputFormat("png", step.Preset.Image);
         var written = new List<string>();
+        // The watermark's logo (#2093), read once for all pages.
+        using var logo = step.Preset.Image.Watermark is { } watermark ? Watermarker.Logo.Open(watermark) : null;
         for (var i = 0; i < files.Count; i++)
         {
             var path = step.Output.Allocate(extension, files.Count > 1 ? $"_p{i + 1}" : null);
             if (path is null)
                 continue;
             using var image = new MagickImage(files[i]);
-            ImageEncoder.ApplyOptions(image, step.Preset.Image, "png");
+            ImageEncoder.ApplyOptions(image, step.Preset.Image, "png", logo);
             image.Write(path, format);
             written.Add(path);
         }
@@ -327,6 +380,7 @@ public sealed class GhostscriptConverter : IConverter, IImageTransformer, IPdfAr
             return null;
         try
         {
+            Pdf.PdfPreflight.Check(step.InputPath);
             using var document = PdfReader.Open(step.InputPath, PdfDocumentOpenMode.Import);
             return PageRange.Parse(step.Preset.Pdf.PageRange, document.PageCount);
         }

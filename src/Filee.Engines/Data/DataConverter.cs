@@ -1,10 +1,16 @@
 // Structured data between JSON, JSON Lines, YAML, TOML and XML (and CSV for tables), plus vCard contacts and iCalendar ↔ CSV,
-// in-process. Every format is read into one tree (DataTree) and written from it, so structure and types carry over as
-// far as the target can hold them; see the format files for what each one loses (TOML has no null, XML no types,
-// CSV only tables). Output is UTF-8 without BOM (CSV: with BOM, like the spreadsheet engine), indented by two spaces.
-// Spreadsheets reach JSON and the others through CSV (XLSX → CSV → JSON), contacts and calendars through CSV as well. HAR
-// network logs are read as JSON, and become a table of their requests (HarData). Property lists (.plist, XML or binary) are
-// read by PlistData and reach the same targets, and plain text as the YAML listing of their tree.
+// and NEXUS, FASTA and PHYLIP biological sequence alignments ↔ each other, in-process. Every tree format is read into
+// one tree (DataTree) and written from it, so structure and types carry over as far as the target can hold them; see the
+// format files for what each one loses (TOML has no null, XML no types, CSV only tables). Output is UTF-8 without BOM
+// (CSV: with BOM, like the spreadsheet engine), indented by two spaces. Spreadsheets reach JSON and the others through
+// CSV (XLSX → CSV → JSON), contacts and calendars through CSV as well. HAR network logs are read as JSON, and become a
+// table of their requests (HarData). Property lists (.plist, XML or binary) are read by PlistData and reach the same
+// targets, and plain text as the YAML listing of their tree. Sequence alignments are read and written by SequenceAlignment.
+// Access Jet 4 databases (.mdb) are read by JetDatabase and exported to one JSON file keyed by table name.
+// Sogou Pinyin dictionaries (.scel) are read by SogouScel and written as a word list (TXT) or a Rime dictionary (YAML).
+// SnapGene DNA files (.dna) are read by SnapGeneDna and written as FASTA (sequence only) or GenBank (.gb, with features).
+// RIS reference lists (.ris) are read by RisReferences and written as a CSV table, one row per reference.
+// Electronic invoices (UBL and CII XML) are read by EInvoice and written as a CSV table, one row per line of the invoice.
 
 using System.Text;
 using Filee.Core.Conversion;
@@ -14,10 +20,11 @@ using Filee.Engines.Office.Sheets;
 
 namespace Filee.Engines.Data;
 
-/// <summary>JSON, JSON Lines, YAML, TOML, XML and CSV into each other; vCard and iCalendar ↔ CSV; HAR and property lists → all of them.</summary>
-public sealed class DataConverter : IConverter
+/// <summary>JSON, JSON Lines, YAML, TOML, XML and CSV into each other; vCard and iCalendar ↔ CSV; RIS references → CSV; electronic invoices (UBL, CII) → CSV; HAR and property lists → all of them; Access Jet 4 (.mdb) → JSON; Sogou dictionaries (.scel) → TXT and Rime; NEXUS, FASTA and PHYLIP alignments ↔ each other; SnapGene DNA (.dna) → FASTA and GenBank.</summary>
+public sealed class DataConverter : IConverter, IInvoiceCheck
 {
     private static readonly string[] Trees = ["json", "jsonl", "yaml", "toml", "xml"];
+    private static readonly string[] Alignments = ["nex", "fasta", "phy"];
 
     public string Id => "data";
     public string DisplayName => "Data (built-in)";
@@ -32,15 +39,26 @@ public sealed class DataConverter : IConverter
         new("csv", "vcf"),
         .. Trees.Append("csv").Select(to => new ConversionEdge("har", to)),
         .. Trees.Append("csv").Append("txt").Select(to => new ConversionEdge("plist", to)),
+        new("mdb", "json"),
+        // Text dumps of a word list, not documents: never a hop on the way to another format.
+        new("scel", "txt", DirectOnly: true),
+        new("scel", "yaml", DirectOnly: true),
         new("ics", "csv"),
         new("csv", "ics"),
+        new("ris", "csv"),
         new("txt", "csv", DirectOnly: true),
+        .. Alignments.SelectMany(from => Alignments.Where(to => to != from).Select(to => new ConversionEdge(from, to))),
+        // SnapGene DNA sequences: sequence-only FASTA or annotated GenBank, direct steps only.
+        new("dna", "fasta", DirectOnly: true),
+        new("dna", "gb", DirectOnly: true),
     ];
 
     public EngineStatus GetStatus() =>
-        EngineStatus.Available("JSON, JSON Lines, YAML, TOML, XML, CSV ↔ each other; vCard and iCalendar ↔ CSV; property lists → each of them and TXT",
+        EngineStatus.Available("JSON, JSON Lines, YAML, TOML, XML, CSV ↔ each other; vCard and iCalendar ↔ CSV; RIS references → CSV; electronic invoices (UBL, CII) → CSV; property lists → each of them and TXT; Access Jet 4 (.mdb) → JSON; Sogou dictionaries (.scel) → TXT and Rime YAML; NEXUS, FASTA and PHYLIP alignments ↔ each other; SnapGene DNA (.dna) → FASTA and GenBank",
             $"{EngineVersions.BuiltIn} · {EngineVersions.Library("YamlDotNet", typeof(YamlDotNet.RepresentationModel.YamlStream))}"
             + $" · {EngineVersions.Library("Tomlyn", typeof(Tomlyn.TomlSerializer))}");
+
+    public bool IsInvoice(string path, string format) => format == "xml" && EInvoice.IsInvoice(path);
 
     private static readonly UTF8Encoding Utf8 = new(encoderShouldEmitUTF8Identifier: false);
 
@@ -48,6 +66,55 @@ public sealed class DataConverter : IConverter
         Task.Run<IReadOnlyList<string>>(() =>
         {
             progress?.Report(0.1);
+            if (step.From == "mdb")
+            {
+                if (step.Output.Allocate("json") is not { } jsonPath)
+                    return [];
+                JetDatabase.ExportToJson(step.InputPath, jsonPath, progress, cancellationToken: cancellationToken);
+                progress?.Report(1);
+                return [jsonPath];
+            }
+            if (step.From == "scel")
+            {
+                var dictionary = SogouScel.Read(step.InputPath, cancellationToken);
+                progress?.Report(0.6);
+                if (step.Output.Allocate(step.To) is not { } scelOutput)
+                    return [];
+                if (step.To == "yaml")
+                    SogouScel.WriteRime(dictionary.Entries, SogouScel.RimeName(scelOutput),
+                        Path.GetFileName(step.OriginalSourcePath ?? step.InputPath), scelOutput, cancellationToken);
+                else
+                    SogouScel.WriteWordList(dictionary.Entries, scelOutput, cancellationToken);
+                progress?.Report(1);
+                return [scelOutput];
+            }
+            if (step.From == "dna")
+            {
+                var record = SnapGeneDna.Read(step.InputPath, cancellationToken);
+                progress?.Report(0.6);
+                var name = Path.GetFileNameWithoutExtension(step.OriginalSourcePath ?? step.InputPath);
+                if (step.Output.Allocate(step.To) is not { } dnaOutput)
+                    return [];
+                if (step.To == "gb")
+                    SnapGeneDna.WriteGenBank(record, name, dnaOutput, cancellationToken);
+                else
+                    SnapGeneDna.WriteFasta(record, name, dnaOutput, cancellationToken);
+                progress?.Report(1);
+                return [dnaOutput];
+            }
+            if (step.From is "nex" or "fasta" or "phy")
+            {
+                var source = HwpxConverter.DecodeText(File.ReadAllBytes(step.InputPath));
+                var alignment = SequenceAlignment.Read(source, step.From, cancellationToken);
+                progress?.Report(0.6);
+                var rendered = SequenceAlignment.Write(alignment, step.To, cancellationToken);
+                cancellationToken.ThrowIfCancellationRequested();
+                if (step.Output.Allocate(step.To) is not { } outputPath)
+                    return [];
+                WriteAtomically(outputPath, rendered, cancellationToken);
+                progress?.Report(1);
+                return [outputPath];
+            }
             if (step.From == "txt" && step.To == "csv")
             {
                 var source = HwpxConverter.DecodeText(File.ReadAllBytes(step.InputPath));
@@ -80,6 +147,28 @@ public sealed class DataConverter : IConverter
                 File.WriteAllText(vcf, VCard.Write(contacts), Utf8);
                 progress?.Report(1);
                 return [vcf];
+            }
+            if (step.From == "ris")
+            {
+                var references = RisReferences.Read(HwpxConverter.DecodeText(File.ReadAllBytes(step.InputPath)));
+                if (references.Count == 0)
+                    throw new InvalidDataException("The file has no RIS references.");
+                cancellationToken.ThrowIfCancellationRequested();
+                if (step.Output.Allocate("csv") is not { } csv)
+                    return [];
+                CsvFormat.WriteRows(RisReferences.ToRows(references), csv);
+                progress?.Report(1);
+                return [csv];
+            }
+            if (step is { From: "xml", To: "csv" } && EInvoice.IsInvoice(step.InputPath))
+            {
+                var table = EInvoice.Load(step.InputPath).Table();
+                cancellationToken.ThrowIfCancellationRequested();
+                if (step.Output.Allocate("csv") is not { } csv)
+                    return [];
+                CsvFormat.WriteRows(table, csv);
+                progress?.Report(1);
+                return [csv];
             }
             if (step.From == "ics")
             {
@@ -149,6 +238,22 @@ public sealed class DataConverter : IConverter
         "plist" => PlistData.Read(path),
         _ => ReadText(HwpxConverter.DecodeText(File.ReadAllBytes(path)), format),
     };
+
+    private static void WriteAtomically(string outputPath, string text, CancellationToken cancellationToken)
+    {
+        var temp = outputPath + "." + Guid.NewGuid().ToString("N")[..8] + ".tmp";
+        try
+        {
+            File.WriteAllText(temp, text, Utf8);
+            cancellationToken.ThrowIfCancellationRequested();
+            File.Move(temp, outputPath, overwrite: true);
+        }
+        catch
+        {
+            try { File.Delete(temp); } catch (IOException) { }
+            throw;
+        }
+    }
 
     private static object? ReadText(string text, string format) => format switch
     {

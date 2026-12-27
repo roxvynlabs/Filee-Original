@@ -1,7 +1,8 @@
-// Carries bookmarks, destinations, links and page-backed AcroForm fields when PDFsharp imports pages.
+// Carries bookmarks, destinations, labels, links and page-backed AcroForm fields when PDFsharp imports pages.
 // The extra catalog graphs are untrusted: traversal is iterative, bounded and checked before linking.
 
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using System.Text;
 using PdfSharp.Pdf;
 using PdfSharp.Pdf.Advanced;
@@ -25,6 +26,19 @@ internal sealed class PdfMergeStructure(PdfDocument output, PdfMergeStructure.Li
         public int ResourceItems { get; init; } = 1_000_000;
         public int AppearanceLength { get; init; } = 4096;
         public int AppearanceBytes { get; init; } = 1024 * 1024;
+        public int AnnotationEntries { get; init; } = 1_000_000;
+        public int AnnotationCopyItems { get; init; } = 1_000_000;
+        public int AnnotationCopyBytes { get; init; } = 4 * 1024 * 1024;
+        public int EmbeddedFiles { get; init; } = 100_000;
+        public int EmbeddedFileObjects { get; init; } = 100_000;
+        public int EmbeddedFileDepth { get; init; } = 64;
+        public int EmbeddedFileItems { get; init; } = 1_000_000;
+        public int EmbeddedFileStringBytes { get; init; } = 4 * 1024 * 1024;
+        public long EmbeddedFileBytes { get; init; } = 256L * 1024 * 1024;
+        public Action? BeforeEmbeddedFileItem { get; init; }
+        public Action? BeforeEmbeddedFileCopy { get; init; }
+        public Action<string>? BeforeEmbeddedFileRoleItem { get; init; }
+        public Action? BeforeEmbeddedFileCostItem { get; init; }
         public Action? BeforeCarry { get; init; }
         public PdfMergePaperFitter.Limits? Paper { get; init; }
     }
@@ -35,6 +49,7 @@ internal sealed class PdfMergeStructure(PdfDocument output, PdfMergeStructure.Li
         public bool Opened { get; } = opened;
         public List<Outline> Children { get; } = [];
         public int VisibleChildren { get; set; }
+        public bool Dead { get; init; }
     }
 
     private readonly List<Outline> _outlines = [];
@@ -48,10 +63,729 @@ internal sealed class PdfMergeStructure(PdfDocument output, PdfMergeStructure.Li
     private int _stringBytes;
     private bool _needAppearances;
     private IReadOnlyDictionary<PdfObjectID, PdfMergePaperFitter.Transform>? _transforms;
+    private readonly Dictionary<PdfPage, List<(PdfDictionary Original, PdfDictionary Imported)>> _annotations = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<PdfDocument, Dictionary<PdfObjectID, List<(PdfDictionary Original, PdfDictionary Imported)>>> _sourceAnnotations = [];
+    private readonly HashSet<PdfDictionary> _rejectedLinks = new(ReferenceEqualityComparer.Instance);
+    private sealed record Page(string? Style, PdfString? Prefix, int TextId, int Number);
+    private sealed record Range(int Index, string? Style, PdfString? Prefix, int TextId, long Start);
+    private readonly Dictionary<string, int> _labelTexts = new(StringComparer.Ordinal) { [""] = 0 };
+    private readonly Dictionary<PdfDocument, Range[]?> _labelRanges = new(ReferenceEqualityComparer.Instance);
+    private readonly List<Page> _labels = [];
+    private bool _anyLabels;
+
+    private sealed class AttachmentSuffix
+    {
+        public long Next { get; set; } = 2;
+    }
+
+    private sealed class AttachmentKey(int length)
+    {
+        public int Length { get; } = length;
+        public string? Bytes { get; set; }
+        public AttachmentSuffix? Suffix { get; set; }
+        public bool Accepted { get; set; }
+        public int KeyCount { get; set; } = -1;
+    }
+
+    // PdfObjectID has no typed equality; compare its fields without boxing on every cache hit.
+    private static readonly IEqualityComparer<(PdfObjectID Id, PdfObject? Direct)> AttachmentIdentities =
+        EqualityComparer<(PdfObjectID Id, PdfObject? Direct)>.Create((x, y) =>
+            x.Id.ObjectNumber == y.Id.ObjectNumber && x.Id.GenerationNumber == y.Id.GenerationNumber &&
+            ReferenceEquals(x.Direct, y.Direct), value =>
+            HashCode.Combine(value.Id.GetHashCode(), value.Direct is null ? 0 : RuntimeHelpers.GetHashCode(value.Direct)));
+
+    private sealed class AttachmentSource
+    {
+        public bool Read { get; set; }
+        public HashSet<string> Keys { get; } = new(StringComparer.Ordinal);
+        public Dictionary<PdfItem, AttachmentKey> Texts { get; } = new(ReferenceEqualityComparer.Instance);
+        public Dictionary<(PdfObjectID Id, PdfObject? Direct), AttachmentGraph?> Graphs { get; } = new(AttachmentIdentities);
+        public Dictionary<(PdfObjectID Id, PdfObject? Direct), PdfObject> Copies { get; } = new(AttachmentIdentities);
+        public Dictionary<(PdfObjectID Id, PdfObject? Direct), bool> Filters { get; } = new(AttachmentIdentities);
+        public Dictionary<(PdfObjectID Id, PdfObject? Direct), bool> Streams { get; } = new(AttachmentIdentities);
+        public Dictionary<(PdfObjectID Id, PdfObject? Direct), bool> EmbeddedStreams { get; } = new(AttachmentIdentities);
+        public Dictionary<(PdfObjectID Id, PdfObject? Direct), bool> RelatedFiles { get; } = new(AttachmentIdentities);
+        public HashSet<(PdfDictionary Original, PdfDictionary Imported)> Annotations { get; } = [];
+        public Dictionary<(PdfObjectID Id, PdfObject? Direct), List<(PdfDictionary Specification, PdfDictionary Annotation)>> Files { get; } = new(AttachmentIdentities);
+    }
+
+    private sealed class AttachmentNode(PdfObject source)
+    {
+        public PdfObject Source { get; } = source;
+        public List<(string? Key, PdfItem Value)> Items { get; } = new(source is PdfDictionary dictionary
+            ? Math.Min(4, Math.Max(0, dictionary.Elements.Count - (dictionary.Stream is null ? 0 : 1))) : 0);
+        public byte[]? Stream { get; init; }
+    }
+
+    private readonly record struct GraphCost(long Objects, long StringBytes, long Bytes);
+    private sealed class AttachmentGraph(PdfDictionary root, Dictionary<(PdfObjectID Id, PdfObject? Direct), AttachmentNode> nodes,
+        GraphCost cost, bool typeMissing, PdfDictionary? ci)
+    {
+        public PdfDictionary Root { get; } = root;
+        public Dictionary<(PdfObjectID Id, PdfObject? Direct), AttachmentNode> Nodes { get; } = nodes;
+        public GraphCost Cost { get; } = cost;
+        public bool TypeMissing { get; } = typeMissing;
+        public PdfDictionary? CI { get; } = ci;
+        public PdfDictionary? Accepted { get; set; }
+    }
+
+    private struct AttachmentFrame(AttachmentNode node, int depth)
+    {
+        public AttachmentNode Node { get; } = node;
+        public int Depth { get; } = depth;
+        public int Index { get; set; }
+        public IEnumerator<KeyValuePair<string, PdfItem?>>? Entries { get; } =
+            node.Source is PdfDictionary dictionary ? dictionary.Elements.GetEnumerator() : null;
+    }
+
+    private static readonly string[] EmbeddedFileKeys = ["/F", "/UF", "/DOS", "/Mac", "/Unix"];
+    private readonly Dictionary<PdfDocument, AttachmentSource> _attachmentSources = new(ReferenceEqualityComparer.Instance);
+    private readonly SortedDictionary<string, (PdfItem Name, PdfDictionary Specification)> _attachments = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, AttachmentSuffix> _attachmentSuffixes = new(StringComparer.Ordinal);
+    private long _attachmentObjects;
+    private long _attachmentStrings;
+    private long _attachmentBytes;
+    private int _attachmentItems;
+    private bool _attachmentsStopped;
+
+    private AttachmentSource AttachmentState(PdfDocument source)
+    {
+        if (!_attachmentSources.TryGetValue(source, out var state))
+        {
+            state = new AttachmentSource();
+            _attachmentSources.Add(source, state);
+        }
+        return state;
+    }
+
+    private bool TakeAttachmentItems(int count)
+    {
+        if (_attachmentsStopped)
+            return false;
+        if (count > limits.EmbeddedFileItems - _attachmentItems)
+        {
+            _attachmentsStopped = true;
+            return false;
+        }
+        _attachmentItems += count;
+        return true;
+    }
+
+    private PdfItem? AttachmentItem(PdfDictionary dictionary, string key, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (!dictionary.Elements.ContainsKey(key) || !TakeAttachmentItems(1))
+            return null;
+        return dictionary.Elements[key];
+    }
+
+    private void RememberAttachment(PdfDocument source, PdfDictionary annotation, PdfDictionary mapped, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (_attachmentsStopped)
+            return;
+        var state = AttachmentState(source);
+        if (state.Annotations.Contains((annotation, mapped)) || !TakeAttachmentItems(2))
+            return;
+        state.Annotations.Add((annotation, mapped));
+        if (Dictionary(annotation.Elements["/FS"]) is not { } original ||
+            Dictionary(mapped.Elements["/FS"]) is not { } imported)
+            return;
+        var id = Identity(original);
+        if (!state.Files.TryGetValue(id, out var files))
+            state.Files.Add(id, files = []);
+        files.Add((imported, mapped));
+    }
+
+    internal void Attachments(PdfDocument source, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        var state = AttachmentState(source);
+        if (state.Read)
+            return;
+        state.Read = true;
+        if (!_attachmentsStopped && _attachments.Count < limits.EmbeddedFiles)
+            ReadAttachments(source, state, ct);
+    }
+
+    private void ReadAttachments(PdfDocument source, AttachmentSource state, CancellationToken ct)
+    {
+        if (Dictionary(source.Internals.Catalog.Elements["/Names"]) is not { } names ||
+            Dictionary(names.Elements["/EmbeddedFiles"]) is not { } tree)
+            return;
+        WalkTree(tree, "/Names", pairs =>
+        {
+            for (var i = 0; i < pairs.Elements.Count;)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (_attachments.Count >= limits.EmbeddedFiles)
+                    return;
+                var count = Math.Min(2, pairs.Elements.Count - i);
+                if (!TakeAttachmentItems(count))
+                    return;
+                if (count == 1)
+                    break;
+                var keyItem = pairs.Elements[i++];
+                var item = pairs.Elements[i++];
+                var identity = keyItem is PdfReference reference ? reference.Value : keyItem;
+                if (identity is not (PdfString or PdfStringObject))
+                    continue;
+                if (!state.Texts.TryGetValue(identity, out var key))
+                    state.Texts.Add(identity, key = new AttachmentKey(ByteCount(Text(keyItem)!)));
+                if (key.Accepted || key.Length > limits.EmbeddedFileStringBytes - _attachmentStrings ||
+                    Dictionary(item) is not { Stream: null } specification)
+                    continue;
+                var id = Identity(specification);
+                if (!state.Graphs.TryGetValue(id, out var graph))
+                {
+                    graph = ReadAttachment(specification, state, ct);
+                    if (!_attachmentsStopped)
+                        state.Graphs.Add(id, graph);
+                }
+                if (_attachmentsStopped)
+                    return;
+                if (graph is null)
+                    continue;
+                var cost = graph.Accepted is null ? graph.Cost : new GraphCost(0, 0, 0);
+                if (cost.Objects > limits.EmbeddedFileObjects - _attachmentObjects ||
+                    cost.Bytes > limits.EmbeddedFileBytes - _attachmentBytes ||
+                    cost.StringBytes > limits.EmbeddedFileStringBytes - _attachmentStrings)
+                    continue;
+                var remaining = limits.EmbeddedFileStringBytes - _attachmentStrings - cost.StringBytes;
+                if (key.Length > remaining)
+                    continue;
+                key.Bytes ??= Bytes(Text(keyItem)!);
+                // Accepted keys only grow; avoid hashing a repeatedly rejected long key until that set changes.
+                if (key.KeyCount != state.Keys.Count)
+                {
+                    key.Accepted = state.Keys.Contains(key.Bytes);
+                    key.KeyCount = state.Keys.Count;
+                }
+                if (key.Accepted)
+                    continue;
+                var renamed = key.Bytes;
+                if (key.Suffix is null && _attachments.ContainsKey(renamed))
+                {
+                    if (!_attachmentSuffixes.TryGetValue(renamed, out var suffix))
+                        _attachmentSuffixes.Add(renamed, suffix = new AttachmentSuffix());
+                    key.Suffix = suffix;
+                }
+                if (key.Suffix is { } progress)
+                {
+                    var width = key.Bytes.Length % 2 == 0 && key.Bytes.StartsWith("\xfe\xff", StringComparison.Ordinal) ? 2 : 1;
+                    while (true)
+                    {
+                        limits.BeforeEmbeddedFileItem?.Invoke();
+                        ct.ThrowIfCancellationRequested();
+                        var digits = 1;
+                        for (var n = progress.Next; n >= 10; n /= 10)
+                            digits++;
+                        if (width * (1L + digits) > remaining - key.Length)
+                        {
+                            renamed = null;
+                            break;
+                        }
+                        var suffix = "-" + progress.Next.ToString(CultureInfo.InvariantCulture);
+                        renamed = key.Bytes + (width == 2
+                            ? Encoding.Latin1.GetString(Encoding.BigEndianUnicode.GetBytes(suffix)) : suffix);
+                        if (!_attachments.ContainsKey(renamed))
+                            break;
+                        progress.Next++;
+                    }
+                }
+                if (renamed is null)
+                    continue;
+                var copied = CopyAttachment(graph, state, ct);
+                _attachments.Add(renamed, (Raw(renamed), copied));
+                state.Keys.Add(key.Bytes);
+                key.Accepted = true;
+                if (key.Suffix is not null)
+                    key.Suffix.Next++;
+                _attachmentObjects += cost.Objects;
+                _attachmentStrings += cost.StringBytes + renamed.Length;
+                _attachmentBytes += cost.Bytes;
+                graph.Accepted = copied;
+            }
+        }, ct, count => _attachments.Count < limits.EmbeddedFiles && TakeAttachmentItems(count));
+    }
+
+    private bool CheckAttachmentFilter(PdfItem? item, AttachmentSource state, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        var value = Present(item);
+        if (value is null)
+            return true;
+        if (value is PdfName name)
+            return name.Value != "/Crypt";
+        if (value is not PdfArray array)
+            return false;
+        var id = Identity(array);
+        if (state.Filters.TryGetValue(id, out var valid))
+            return valid;
+        valid = true;
+        for (var i = 0; i < array.Elements.Count; i++)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (!TakeAttachmentItems(1))
+                return false;
+            limits.BeforeEmbeddedFileRoleItem?.Invoke("Filter");
+            ct.ThrowIfCancellationRequested();
+            if (Name(array.Elements[i]) is not { } filter || filter == "/Crypt")
+            {
+                valid = false;
+                break;
+            }
+        }
+        state.Filters.Add(id, valid);
+        return valid;
+    }
+
+    private bool CheckAttachmentStream(PdfDictionary stream, AttachmentSource state, CancellationToken ct, bool embedded)
+    {
+        ct.ThrowIfCancellationRequested();
+        var id = Identity(stream);
+        if (!state.Streams.TryGetValue(id, out var valid))
+        {
+            valid = stream.Stream is not null &&
+                CheckAttachmentFilter(AttachmentItem(stream, "/Filter", ct), state, ct);
+            if (!_attachmentsStopped)
+                state.Streams.Add(id, valid);
+        }
+        if (!valid || !embedded)
+            return valid;
+        if (!state.EmbeddedStreams.TryGetValue(id, out valid))
+        {
+            var type = Present(AttachmentItem(stream, "/Type", ct));
+            valid = type is null || type is PdfName { Value: "/EmbeddedFile" };
+            if (!_attachmentsStopped)
+                state.EmbeddedStreams.Add(id, valid);
+        }
+        return valid;
+    }
+
+    private bool CheckRelatedFiles(PdfArray array, AttachmentSource state, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        var id = Identity(array);
+        if (state.RelatedFiles.TryGetValue(id, out var valid))
+            return valid;
+        valid = array.Elements.Count % 2 == 0;
+        for (var i = 0; valid && i < array.Elements.Count; i += 2)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (!TakeAttachmentItems(1))
+                return false;
+            limits.BeforeEmbeddedFileRoleItem?.Invoke("RF");
+            ct.ThrowIfCancellationRequested();
+            if (Text(array.Elements[i]) is null)
+            {
+                valid = false;
+                break;
+            }
+            if (!TakeAttachmentItems(1))
+                return false;
+            limits.BeforeEmbeddedFileRoleItem?.Invoke("RF");
+            ct.ThrowIfCancellationRequested();
+            valid = Dictionary(array.Elements[i + 1]) is { } stream &&
+                CheckAttachmentStream(stream, state, ct, true);
+        }
+        if (!_attachmentsStopped)
+            state.RelatedFiles.Add(id, valid);
+        return valid;
+    }
+
+    private AttachmentGraph? ReadAttachment(PdfDictionary specification, AttachmentSource state, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        var type = Present(AttachmentItem(specification, "/Type", ct));
+        if (specification.Stream is not null || type is not null and not PdfName { Value: "/Filespec" } ||
+            Dictionary(AttachmentItem(specification, "/EF", ct)) is not { } ef)
+            return null;
+        var rfItem = Present(AttachmentItem(specification, "/RF", ct));
+        var ciItem = Present(AttachmentItem(specification, "/CI", ct));
+        if (rfItem is not null and not PdfDictionary || ciItem is not null and not PdfDictionary)
+            return null;
+        var found = false;
+        var filename = false;
+        foreach (var key in EmbeddedFileKeys)
+        {
+            filename |= Text(AttachmentItem(specification, key, ct)) is not null;
+            var embedded = Present(AttachmentItem(ef, key, ct));
+            if (embedded is not null)
+            {
+                if (embedded is not PdfDictionary stream ||
+                    !CheckAttachmentStream(stream, state, ct, true))
+                    return null;
+                found = true;
+            }
+            if (rfItem is PdfDictionary rf && Present(AttachmentItem(rf, key, ct)) is { } related &&
+                (embedded is null || related is not PdfArray array || !CheckRelatedFiles(array, state, ct)))
+                return null;
+        }
+        if (!found || !filename || _attachmentsStopped)
+            return null;
+        var nodes = new Dictionary<(PdfObjectID Id, PdfObject? Direct), AttachmentNode>(AttachmentIdentities);
+        var stack = new Stack<AttachmentFrame>();
+        long objects = 0, strings = type is null ? 14 : 0, bytes = 0;
+        bool Fits() => objects <= limits.EmbeddedFileObjects && strings <= limits.EmbeddedFileStringBytes &&
+            bytes <= limits.EmbeddedFileBytes && !_attachmentsStopped;
+        bool Visit(PdfItem item, int depth)
+        {
+            ct.ThrowIfCancellationRequested();
+            var original = item is PdfReference reference ? reference.Value : item;
+            if (original is null)
+                return false;
+            if (original is PdfStringObject shared)
+            {
+                if (nodes.ContainsKey(Identity(shared)))
+                    return true;
+                limits.BeforeEmbeddedFileCostItem?.Invoke();
+                ct.ThrowIfCancellationRequested();
+                strings += ByteCount(new PdfString(shared.Value, shared.Encoding));
+                nodes.Add(Identity(shared), new AttachmentNode(shared));
+                return Fits();
+            }
+            if (original is not (PdfDictionary or PdfArray))
+            {
+                var scalar = ValueObject(original);
+                strings += scalar switch
+                {
+                    PdfString text => ByteCount(text),
+                    PdfName name => name.Value.Length,
+                    _ => 0,
+                };
+                return scalar is PdfNull or PdfString or PdfName or PdfBoolean or PdfInteger or PdfLongInteger ||
+                    scalar is PdfReal real && double.IsFinite(real.Value);
+            }
+            var obj = (PdfObject)original;
+            if (nodes.ContainsKey(Identity(obj)))
+                return true;
+            limits.BeforeEmbeddedFileItem?.Invoke();
+            ct.ThrowIfCancellationRequested();
+            if (depth > limits.EmbeddedFileDepth)
+                return false;
+            limits.BeforeEmbeddedFileCostItem?.Invoke();
+            ct.ThrowIfCancellationRequested();
+            objects++;
+            if (obj is PdfDictionary dictionary)
+            {
+                if (Name(AttachmentItem(dictionary, "/Type", ct)) is "/Page" or "/Pages" or "/Catalog")
+                    return false;
+                if (dictionary.Stream is not null)
+                {
+                    if (!CheckAttachmentStream(dictionary, state, ct, false))
+                        return false;
+                    strings += 7; // CreateStream writes the actual /Length.
+                    bytes += dictionary.Stream.Value.LongLength;
+                }
+            }
+            if (!Fits())
+                return false;
+            var node = new AttachmentNode(obj) { Stream = (obj as PdfDictionary)?.Stream?.Value };
+            nodes.Add(Identity(obj), node);
+            stack.Push(new AttachmentFrame(node, depth));
+            return true;
+        }
+        try
+        {
+            if (!Visit(specification, 1))
+                return null;
+            while (stack.TryPeek(out var frame))
+            {
+                ct.ThrowIfCancellationRequested();
+                string? key = null;
+                PdfItem? item;
+                if (frame.Entries is { } entries)
+                {
+                    // MoveNext reads one entry; reserve its work before advancing the enumerator.
+                    if (frame.Index >= ((PdfDictionary)frame.Node.Source).Elements.Count)
+                    {
+                        entries.Dispose();
+                        stack.Pop();
+                        continue;
+                    }
+                    if (!TakeAttachmentItems(1))
+                        return null;
+                    entries.MoveNext();
+                    frame.Index++;
+                    stack.Pop();
+                    stack.Push(frame);
+                    (key, item) = entries.Current;
+                    if (item is PdfReference unresolved && unresolved.Value is null)
+                        return null;
+                    if (frame.Node.Stream is not null && key == "/Length" || Present(item) is null)
+                        continue;
+                    strings += key.Length;
+                }
+                else
+                {
+                    var array = (PdfArray)frame.Node.Source;
+                    if (frame.Index >= array.Elements.Count)
+                    {
+                        stack.Pop();
+                        continue;
+                    }
+                    if (!TakeAttachmentItems(1))
+                        return null;
+                    item = array.Elements[frame.Index++];
+                    stack.Pop();
+                    stack.Push(frame);
+                }
+                frame.Node.Items.Add((key, item ?? PdfNull.Value));
+                if (!Visit(item ?? PdfNull.Value, frame.Depth + 1) || !Fits())
+                    return null;
+            }
+            return new AttachmentGraph(specification, nodes, new GraphCost(objects, strings, bytes), type is null,
+                ciItem as PdfDictionary);
+        }
+        finally
+        {
+            foreach (var frame in stack)
+                frame.Entries?.Dispose();
+        }
+    }
+
+    private PdfDictionary CopyAttachment(AttachmentGraph graph, AttachmentSource state, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (graph.Accepted is { } accepted)
+            return accepted;
+        state.Copies.EnsureCapacity(Math.Max(state.Copies.Count, graph.Nodes.Count));
+        var fresh = new List<AttachmentNode>(graph.Nodes.Count);
+        PdfObject Target(PdfObject original)
+        {
+            ct.ThrowIfCancellationRequested();
+            var id = Identity(original);
+            if (state.Copies.TryGetValue(id, out var copy))
+                return copy;
+            limits.BeforeEmbeddedFileCopy?.Invoke();
+            ct.ThrowIfCancellationRequested();
+            copy = Imported(original);
+            if (copy?.Owner != output || copy.GetType() != original.GetType() &&
+                !(copy is PdfDictionary && original is PdfDictionary))
+                copy = null;
+            if (copy is null && state.Files.TryGetValue(id, out var files))
+                copy = files.Select(file => file.Specification).FirstOrDefault(spec => spec.Owner == output);
+            if (copy is null)
+            {
+                copy = original switch
+                {
+                    PdfDictionary => new PdfDictionary(output),
+                    PdfArray => new PdfArray(output),
+                    PdfStringObject text => new PdfStringObject(text.Value, text.Encoding),
+                    _ => throw new InvalidOperationException("Unsupported attachment copy"),
+                };
+                fresh.Add(graph.Nodes[id]);
+            }
+            if (copy.Reference is null)
+                output.Internals.AddObject(copy);
+            state.Copies.Add(id, copy);
+            return copy;
+        }
+        var root = (PdfDictionary)Target(graph.Root);
+        if (graph.CI is { } ci && Dictionary(root.Elements["/CI"]) is { } current)
+        {
+            if (!state.Copies.TryGetValue(Identity(ci), out var normalized))
+            {
+                // Imported objects retain their current contents; only the CI slot becomes indirect.
+                if (current.Owner == output)
+                {
+                    if (current.Reference is null)
+                        output.Internals.AddObject(current);
+                    state.Copies.Add(Identity(ci), current);
+                    normalized = current;
+                }
+                else
+                    normalized = Target(ci);
+            }
+            root.Elements["/CI"] = normalized.Reference!;
+        }
+        for (var i = 0; i < fresh.Count; i++)
+        {
+            ct.ThrowIfCancellationRequested();
+            foreach (var entry in fresh[i].Items)
+            {
+                ct.ThrowIfCancellationRequested();
+                var value = entry.Value is PdfReference reference ? reference.Value : entry.Value;
+                if (value is PdfDictionary or PdfArray or PdfStringObject)
+                    Target((PdfObject)value);
+            }
+        }
+        PdfItem Copy(PdfItem item)
+        {
+            ct.ThrowIfCancellationRequested();
+            var value = item is PdfReference reference ? reference.Value : item;
+            if (value is PdfDictionary or PdfArray or PdfStringObject)
+                return state.Copies[Identity((PdfObject)value)].Reference!;
+            var scalar = ValueObject(value);
+            // Direct scalars have no document owner; only strings have mutable values.
+            return scalar is PdfString text ? new PdfString(text.Value, text.Encoding) : scalar ?? PdfNull.Value;
+        }
+        foreach (var node in fresh)
+        {
+            limits.BeforeEmbeddedFileCopy?.Invoke();
+            ct.ThrowIfCancellationRequested();
+            var copy = state.Copies[Identity(node.Source)];
+            foreach (var (key, value) in node.Items)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (copy is PdfDictionary dictionary)
+                    dictionary.Elements[key!] = Copy(value);
+                else
+                    ((PdfArray)copy).Elements.Add(Copy(value));
+            }
+            if (node.Stream is not null)
+            {
+                ct.ThrowIfCancellationRequested();
+                var data = (byte[])node.Stream.Clone();
+                ct.ThrowIfCancellationRequested();
+                ((PdfDictionary)copy).CreateStream(data);
+            }
+        }
+        if (graph.TypeMissing && Present(root.Elements["/Type"]) is null)
+            root.Elements["/Type"] = new PdfName("/Filespec");
+        if (state.Files.TryGetValue(Identity(graph.Root), out var annotations))
+            foreach (var (_, annotation) in annotations)
+            {
+                ct.ThrowIfCancellationRequested();
+                annotation.Elements["/FS"] = root.Reference!;
+            }
+        return root;
+    }
+
+    internal void Label(PdfDocument source, int index, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (!_labelRanges.TryGetValue(source, out var ranges))
+        {
+            ranges = ReadLabels(source, ct);
+            _labelRanges.Add(source, ranges);
+        }
+        var page = new Page("/D", null, 0, index + 1);
+        if (ranges is not null)
+        {
+            _anyLabels = true;
+            var low = 0;
+            var high = ranges.Length - 1;
+            while (low <= high)
+            {
+                var middle = low + (high - low) / 2;
+                if (ranges[middle].Index <= index)
+                    low = middle + 1;
+                else
+                    high = middle - 1;
+            }
+            if (high >= 0)
+            {
+                var range = ranges[high];
+                var offset = index - range.Index;
+                if (range.Style is null)
+                    page = new Page(null, range.Prefix, range.TextId, 1);
+                else if (range.Start <= int.MaxValue - offset)
+                    page = new Page(range.Style, range.Prefix, range.TextId, (int)range.Start + offset);
+            }
+        }
+        _labels.Add(page);
+    }
+
+    internal void BlankPageLabel() => _labels.Add(new Page(null, null, 0, 1));
+
+    private Range[]? ReadLabels(PdfDocument source, CancellationToken ct)
+    {
+        if (Dictionary(source.Internals.Catalog.Elements["/PageLabels"]) is not { } tree)
+            return null;
+        var ranges = new SortedDictionary<int, Range>();
+        var prefixes = new Dictionary<PdfItem, int>(ReferenceEqualityComparer.Instance);
+        var accepted = false;
+        WalkTree(tree, "/Nums", pairs =>
+        {
+            for (var i = 0; i + 1 < pairs.Elements.Count; i += 2)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (Integer(pairs.Elements[i]) is not { } index || index < 0 ||
+                    Dictionary(pairs.Elements[i + 1]) is not { } section)
+                    continue;
+                var style = Present(section.Elements["/S"]);
+                var prefix = Present(section.Elements["/P"]);
+                var start = Present(section.Elements["/St"]);
+                if (style is not null && (style is not PdfName name || name.Value is not ("/D" or "/R" or "/r" or "/A" or "/a")) ||
+                    prefix is not null and not PdfString ||
+                    start is not null && (Integer(start) is not { } number || number < 1))
+                    continue;
+                accepted = true;
+                // Valid entries beyond the document still enable labels, but cannot apply to a page.
+                if (index >= source.PageCount || ranges.ContainsKey((int)index))
+                    continue;
+                var textId = 0;
+                if (prefix is PdfString value)
+                {
+                    // Value wraps indirect strings; cache by the original string object instead.
+                    PdfItem key = section.Elements["/P"] is PdfReference reference ? reference.Value : value;
+                    if (!prefixes.TryGetValue(key, out textId))
+                    {
+                        string text;
+                        if (value.Encoding == PdfStringEncoding.Unicode)
+                        {
+                            var visible = new StringBuilder(value.Value.Length);
+                            for (var position = 0; position < value.Value.Length; position++)
+                            {
+                                if (value.Value[position] == '\u001B' && value.Value.IndexOf('\u001B', position + 1) is var end && end >= 0)
+                                    position = end;
+                                else
+                                    visible.Append(value.Value[position]);
+                            }
+                            text = visible.ToString();
+                        }
+                        else
+                            text = DocText(value.Value);
+                        if (!_labelTexts.TryGetValue(text, out textId))
+                        {
+                            textId = _labelTexts.Count;
+                            _labelTexts.Add(text, textId);
+                        }
+                        prefixes.Add(key, textId);
+                    }
+                }
+                ranges.Add((int)index, new Range((int)index, (style as PdfName)?.Value, prefix as PdfString,
+                    textId, start is null ? 1 : Integer(start)!.Value));
+            }
+        }, ct);
+        return accepted ? ranges.Values.ToArray() : null;
+    }
+
+    internal static string DocText(string value)
+    {
+        const string Low = "\u02D8\u02C7\u02C6\u02D9\u02DD\u02DB\u02DA\u02DC";
+        const string High = "\u2022\u2020\u2021\u2026\u2014\u2013\u0192\u2044\u2039\u203A\u2212\u2030\u201E\u201C\u201D\u2018\u2019\u201A\u2122\uFB01\uFB02\u0141\u0152\u0160\u0178\u017D\u0131\u0142\u0153\u0161\u017E";
+        var text = new StringBuilder(value.Length);
+        foreach (var c in value)
+            text.Append(c switch
+            {
+                >= '\u0018' and <= '\u001F' => Low[c - '\u0018'],
+                >= '\u0080' and <= '\u009E' => High[c - '\u0080'],
+                '\u00A0' => '\u20AC',
+                _ => c,
+            });
+        return text.ToString();
+    }
+
+    /// <summary>
+    /// Copies the outline and its destinations when the output contains rebuilt pages. With <paramref name="partial"/>
+    /// only some of the source's pages are in the output: bookmarks to the others go.
+    /// </summary>
+    internal void CarryBookmarks(PdfDocument source, IReadOnlyDictionary<PdfObjectID, PdfPage> pages, CancellationToken ct,
+        bool partial = false)
+    {
+        var catalog = source.Internals.Catalog;
+        if (catalog.Elements["/Outlines"] is null)
+            return;
+        var names = ReadDestinations(catalog, pages, ct);
+        CarryOutlines(catalog, pages, names, _outlines, 1, 0, ct, partial);
+    }
 
     internal void Carry(PdfDocument source, IReadOnlyDictionary<PdfObjectID, PdfPage> pages, CancellationToken ct,
         string? sourceName = null, PdfPage? firstPage = null,
-        IReadOnlyDictionary<PdfObjectID, PdfMergePaperFitter.Transform>? transforms = null)
+        IReadOnlyDictionary<PdfObjectID, PdfMergePaperFitter.Transform>? transforms = null, bool partial = false)
     {
         _transforms = transforms;
         if (++_filePosition == 1)
@@ -78,11 +812,176 @@ internal sealed class PdfMergeStructure(PdfDocument output, PdfMergeStructure.Li
         var catalog = source.Internals.Catalog;
         var names = ReadDestinations(catalog, pages, ct);
         if (sourceName is null)
-            CarryOutlines(catalog, pages, names, _outlines, 1, 0, ct);
+            CarryOutlines(catalog, pages, names, _outlines, 1, 0, ct, partial);
         else if (parent is not null)
-            CarryOutlines(catalog, pages, names, parent.Children, 2, 1, ct);
-        CarryLinks(source, pages, names, ct);
-        CarryFields(catalog, ct);
+            CarryOutlines(catalog, pages, names, parent.Children, 2, 1, ct, partial);
+        CarryLinks(source, pages, names, ct, partial);
+        HashSet<PdfDictionary>? widgets = null;
+        if (partial)
+        {
+            widgets = new(ReferenceEqualityComparer.Instance);
+            foreach (var page in pages.Values)
+            {
+                ct.ThrowIfCancellationRequested();
+                foreach (var (_, annotation) in _annotations[page])
+                {
+                    ct.ThrowIfCancellationRequested();
+                    if (Name(annotation.Elements["/Subtype"]) == "/Widget")
+                        widgets.Add(annotation);
+                }
+            }
+        }
+        CarryFields(catalog, ct, widgets);
+    }
+
+    internal void Normalize(IReadOnlyList<(PdfDocument Source, PdfPage Original, PdfPage Imported)> occurrences, CancellationToken ct)
+    {
+        var arrays = new Dictionary<PdfArray, List<(PdfDictionary Original, PdfDictionary Imported)>>(ReferenceEqualityComparer.Instance);
+        var entries = 0;
+        var exhausted = false;
+        foreach (var (source, original, imported) in occurrences)
+        {
+            ct.ThrowIfCancellationRequested();
+            List<(PdfDictionary Original, PdfDictionary Imported)> pairs = [];
+            if (!exhausted && Array(original.Elements["/Annots"]) is { } annotations)
+            {
+                if (!arrays.TryGetValue(annotations, out pairs!))
+                {
+                    pairs = [];
+                    if (annotations.Elements.Count > limits.AnnotationEntries - entries)
+                        exhausted = true;
+                    else
+                    {
+                        entries += annotations.Elements.Count;
+                        var seen = new HashSet<PdfDictionary>(ReferenceEqualityComparer.Instance);
+                        var importedArray = Array(imported.Elements["/Annots"]);
+                        for (var i = 0; i < annotations.Elements.Count; i++)
+                        {
+                            ct.ThrowIfCancellationRequested();
+                            if (Dictionary(annotations.Elements[i]) is not { } annotation || !seen.Add(annotation))
+                                continue;
+                            var mapped = Imported(annotation) as PdfDictionary;
+                            mapped ??= importedArray is not null && i < importedArray.Elements.Count
+                                ? Dictionary(importedArray.Elements[i]) : null;
+                            if (mapped is not null)
+                                pairs.Add((annotation, mapped));
+                        }
+                        arrays.Add(annotations, pairs);
+                    }
+                }
+                if (pairs.Count > limits.AnnotationEntries - entries)
+                    exhausted = true;
+                if (!exhausted)
+                    entries += pairs.Count;
+            }
+            if (exhausted)
+            {
+                imported.Elements.Remove("/Annots");
+                pairs = [];
+            }
+            else
+            {
+                var normalized = new PdfArray(output);
+                foreach (var (_, annotation) in pairs)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    normalized.Elements.Add(annotation.Reference is { } reference ? reference : annotation);
+                }
+                imported.Elements["/Annots"] = normalized;
+            }
+            _annotations.Add(imported, pairs);
+            if (!_sourceAnnotations.TryGetValue(source, out var pages))
+                _sourceAnnotations.Add(source, pages = []);
+            // Retain the first occurrence even when the budget removed all of its annotations.
+            pages.TryAdd(original.Reference!.ObjectID, pairs);
+        }
+    }
+
+    internal void Separate(PdfPages pages, CancellationToken ct)
+    {
+        var owners = new HashSet<PdfDictionary>(ReferenceEqualityComparer.Instance);
+        var sharedValues = new Dictionary<PdfDictionary, Dictionary<PdfItem, PdfItem>>(ReferenceEqualityComparer.Instance);
+        var items = 0;
+        var bytes = 0;
+        var exhausted = false;
+        foreach (var page in pages)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (Array(page.Elements["/Annots"]) is not { } annotations)
+                continue;
+            var separate = new PdfArray(output);
+            foreach (var item in annotations.Elements)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (Dictionary(item) is not { } annotation || _rejectedLinks.Contains(annotation))
+                    continue;
+                if (owners.Add(annotation))
+                {
+                    if (annotation.Elements.ContainsKey("/P"))
+                        annotation.Elements["/P"] = page.Reference;
+                    separate.Elements.Add(item);
+                    continue;
+                }
+                if (exhausted || Name(annotation.Elements["/Subtype"]) is "/Widget" or "/Popup")
+                    continue;
+                var count = annotation.Elements.ContainsKey("/P") ? 0 : 1;
+                var size = annotation.Elements.ContainsKey("/P") ? 0L : 2L;
+                foreach (var entry in annotation.Elements)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    if (entry.Key == "/Popup")
+                        continue;
+                    count++;
+                    size += entry.Key.Length;
+                    if (entry.Value is PdfName name)
+                        size += name.Value.Length;
+                    if (count > limits.AnnotationCopyItems - items || size > limits.AnnotationCopyBytes - bytes)
+                        break;
+                }
+                if (count > limits.AnnotationCopyItems - items || size > limits.AnnotationCopyBytes - bytes)
+                {
+                    exhausted = true;
+                    continue;
+                }
+                items += count;
+                bytes += (int)size;
+                // Promote direct payloads once, so a large string or graph is not written once per page.
+                if (!sharedValues.ContainsKey(annotation))
+                {
+                    var cache = new Dictionary<PdfItem, PdfItem>(ReferenceEqualityComparer.Instance);
+                    sharedValues.Add(annotation, cache);
+                    foreach (var key in annotation.Elements.Keys.ToArray())
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        var value = annotation.Elements[key]!;
+                        if (value is PdfReference || value is not (PdfString or PdfArray or PdfDictionary))
+                            continue;
+                        if (!cache.TryGetValue(value, out var shared))
+                        {
+                            PdfObject obj = value is PdfString text
+                                ? new PdfStringObject(output, text.Value) { Encoding = text.Encoding }
+                                : (PdfObject)value;
+                            if (obj.Reference is null)
+                                output.Internals.AddObject(obj);
+                            shared = obj.Reference!;
+                            cache.Add(value, shared);
+                        }
+                        annotation.Elements[key] = shared;
+                    }
+                }
+                var copy = new PdfDictionary(output);
+                foreach (var entry in annotation.Elements)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    if (entry.Key != "/Popup")
+                        copy.Elements[entry.Key] = entry.Value;
+                }
+                copy.Elements["/P"] = page.Reference;
+                output.Internals.AddObject(copy);
+                separate.Elements.Add(copy.Reference!);
+            }
+            page.Elements["/Annots"] = separate;
+        }
     }
 
     private static string SourceTitle(string sourceName)
@@ -110,12 +1009,13 @@ internal sealed class PdfMergeStructure(PdfDocument output, PdfMergeStructure.Li
         return title.ToString();
     }
 
-    private static PdfItem? Value(PdfItem? item) => item is PdfReference reference ? ValueObject(reference.Value) : ValueObject(item);
+    internal static PdfItem? Value(PdfItem? item) => item is PdfReference reference ? ValueObject(reference.Value) : ValueObject(item);
 
-    private static PdfItem? ValueObject(PdfItem? item) => item switch
+    internal static PdfItem? ValueObject(PdfItem? item) => item switch
     {
         PdfStringObject text => new PdfString(text.Value, text.Encoding),
         PdfIntegerObject integer => new PdfInteger(integer.Value),
+        PdfLongIntegerObject integer => new PdfLongInteger(integer.Value),
         PdfRealObject real => new PdfReal(real.Value),
         PdfNameObject name => new PdfName(name.Value),
         PdfBooleanObject boolean => new PdfBoolean(boolean.Value),
@@ -123,12 +1023,19 @@ internal sealed class PdfMergeStructure(PdfDocument output, PdfMergeStructure.Li
         _ => item,
     };
 
-    private static PdfDictionary? Dictionary(PdfItem? item) => Value(item) as PdfDictionary;
-    private static PdfArray? Array(PdfItem? item) => Value(item) as PdfArray;
-    private static string? Name(PdfItem? item) => (Value(item) as PdfName)?.Value;
-    private static PdfString? Text(PdfItem? item) => Value(item) as PdfString;
+    internal static PdfDictionary? Dictionary(PdfItem? item) => Value(item) as PdfDictionary;
+    internal static PdfArray? Array(PdfItem? item) => Value(item) as PdfArray;
+    internal static string? Name(PdfItem? item) => (Value(item) as PdfName)?.Value;
+    internal static PdfString? Text(PdfItem? item) => Value(item) as PdfString;
+    private static PdfItem? Present(PdfItem? item) => Value(item) is { } value and not PdfNull ? value : null;
+    private static long? Integer(PdfItem? item) => Value(item) switch
+    {
+        PdfInteger integer => integer.Value,
+        PdfLongInteger integer => integer.Value,
+        _ => null,
+    };
 
-    private static (PdfObjectID Id, PdfObject? Direct) Identity(PdfObject item) =>
+    internal static (PdfObjectID Id, PdfObject? Direct) Identity(PdfObject item) =>
         item.Reference is { } reference ? (reference.ObjectID, null) : (default, item);
 
     private PdfObject? Imported(PdfObject external)
@@ -153,7 +1060,7 @@ internal sealed class PdfMergeStructure(PdfDocument output, PdfMergeStructure.Li
         return true;
     }
 
-    private static string Bytes(PdfString text)
+    internal static string Bytes(PdfString text)
     {
         if (text.Encoding != PdfStringEncoding.Unicode && !text.Value.Any(c => c > 255))
             return text.Value;
@@ -170,7 +1077,9 @@ internal sealed class PdfMergeStructure(PdfDocument output, PdfMergeStructure.Li
     private readonly Dictionary<string, int> _destinationSuffixes = new(StringComparer.Ordinal);
     private readonly Dictionary<(string Kind, string Name), int> _resourceSuffixes = new();
     private readonly Dictionary<PdfDictionary, PdfDictionary?> _actions = new(ReferenceEqualityComparer.Instance);
-    private readonly HashSet<PdfDictionary> _links = new(ReferenceEqualityComparer.Instance);
+    // Null when none of the entries of the imported /AA is left.
+    private readonly Dictionary<PdfDictionary, PdfDictionary?> _additionalActions = new(ReferenceEqualityComparer.Instance);
+    private readonly HashSet<PdfDictionary> _rewrittenAnnotations = new(ReferenceEqualityComparer.Instance);
 
     private int ByteCount(PdfString text)
     {
@@ -184,7 +1093,7 @@ internal sealed class PdfMergeStructure(PdfDocument output, PdfMergeStructure.Li
         return count;
     }
 
-    private static int Count(PdfString text) =>
+    internal static int Count(PdfString text) =>
         text.Encoding == PdfStringEncoding.Unicode || text.Value.Any(c => c > 255)
             ? 2 + Encoding.BigEndianUnicode.GetByteCount(text.Value)
             : text.Value.Length;
@@ -208,6 +1117,15 @@ internal sealed class PdfMergeStructure(PdfDocument output, PdfMergeStructure.Li
 
     private static PdfString Raw(string bytes) => new(bytes, PdfStringEncoding.RawEncoding);
 
+    internal static int DestinationLength(string? kind) => kind switch
+    {
+        "/XYZ" => 5,
+        "/Fit" or "/FitB" => 2,
+        "/FitH" or "/FitBH" or "/FitV" or "/FitBV" => 3,
+        "/FitR" => 6,
+        _ => -1,
+    };
+
     private PdfArray? MapDestination(PdfItem? item, IReadOnlyDictionary<PdfObjectID, PdfPage> pages)
     {
         var source = Array(item);
@@ -215,14 +1133,7 @@ internal sealed class PdfMergeStructure(PdfDocument output, PdfMergeStructure.Li
             !pages.TryGetValue(reference.ObjectID, out var page))
             return null;
         var kind = Name(source.Elements[1]);
-        var length = kind switch
-        {
-            "/XYZ" => 5,
-            "/Fit" or "/FitB" => 2,
-            "/FitH" or "/FitBH" or "/FitV" or "/FitBV" => 3,
-            "/FitR" => 6,
-            _ => -1,
-        };
+        var length = DestinationLength(kind);
         if (length < 0 || source.Elements.Count > length ||
             (kind == "/FitR" && source.Elements.Count != length))
             return null;
@@ -290,43 +1201,20 @@ internal sealed class PdfMergeStructure(PdfDocument output, PdfMergeStructure.Li
         if (Dictionary(catalog.Elements["/Names"]) is { } catalogNames &&
             Dictionary(catalogNames.Elements["/Dests"]) is { } tree)
         {
-            var stack = new Stack<(PdfDictionary Node, int Depth)>();
-            var visited = new HashSet<(PdfObjectID Id, PdfObject? Direct)>();
-            // Nodes may share one /Names or /Kids array; reading it again would multiply the work. A /Kids
-            // array is read again only from a shallower depth, where children cut by the depth limit may fit.
-            var expandedNames = new HashSet<(PdfObjectID Id, PdfObject? Direct)>();
-            var expandedKids = new Dictionary<(PdfObjectID Id, PdfObject? Direct), int>();
             var seenKeys = new HashSet<string>(ReferenceEqualityComparer.Instance);
-            stack.Push((tree, 1));
-            while (stack.TryPop(out var entry))
+            WalkTree(tree, "/Names", pairs =>
             {
-                ct.ThrowIfCancellationRequested();
-                if (entry.Depth > limits.NameTreeDepth || visited.Count >= limits.NameTreeNodes ||
-                    !visited.Add(Identity(entry.Node)))
-                    continue;
-                if (Array(entry.Node.Elements["/Names"]) is { } pairs && expandedNames.Add(Identity(pairs)))
-                    for (var i = 0; i + 1 < pairs.Elements.Count; i += 2)
-                    {
-                        ct.ThrowIfCancellationRequested();
-                        // Keys are unique in a name tree; a long key repeated by reference would be converted
-                        // and hashed again for every pair.
-                        if (Text(pairs.Elements[i]) is { } key && ByteCount(key) <= limits.StringBytes - _stringBytes &&
-                            (key.Value.Length < CacheLength || !seenKeys.Contains(key.Value)) &&
-                            Register(false, () => Bytes(key), pairs.Elements[i + 1]) && key.Value.Length >= CacheLength)
-                            seenKeys.Add(key.Value);
-                    }
-                if (Array(entry.Node.Elements["/Kids"]) is { } kids &&
-                    (!expandedKids.TryGetValue(Identity(kids), out var depth) || entry.Depth < depth))
+                for (var i = 0; i + 1 < pairs.Elements.Count; i += 2)
                 {
-                    expandedKids[Identity(kids)] = entry.Depth;
-                    for (var i = kids.Elements.Count - 1; i >= 0; i--)
-                    {
-                        ct.ThrowIfCancellationRequested();
-                        if (Dictionary(kids.Elements[i]) is { } child && !visited.Contains(Identity(child)))
-                            stack.Push((child, entry.Depth + 1));
-                    }
+                    ct.ThrowIfCancellationRequested();
+                    // Keys are unique in a name tree; a long key repeated by reference would be converted
+                    // and hashed again for every pair.
+                    if (Text(pairs.Elements[i]) is { } key && ByteCount(key) <= limits.StringBytes - _stringBytes &&
+                        (key.Value.Length < CacheLength || !seenKeys.Contains(key.Value)) &&
+                        Register(false, () => Bytes(key), pairs.Elements[i + 1]) && key.Value.Length >= CacheLength)
+                        seenKeys.Add(key.Value);
                 }
-            }
+            }, ct);
         }
         if (Dictionary(catalog.Elements["/Dests"]) is { } old)
             foreach (var key in old.Elements.Keys)
@@ -337,6 +1225,56 @@ internal sealed class PdfMergeStructure(PdfDocument output, PdfMergeStructure.Li
                     Register(true, () => key[1..], old.Elements[key]);
             }
         return names;
+    }
+
+    private void WalkTree(PdfDictionary root, string leaf, Action<PdfArray> pairs, CancellationToken ct,
+        Func<int, bool>? takeItems = null) =>
+        WalkTree(root, leaf, limits.NameTreeDepth, limits.NameTreeNodes, pairs, ct, takeItems);
+
+    internal static void WalkTree(PdfDictionary root, string leaf, int maxDepth, int maxNodes, Action<PdfArray> pairs,
+        CancellationToken ct, Func<int, bool>? takeItems = null)
+    {
+        var stack = new Stack<(PdfDictionary? Node, PdfArray? Kids, int Index, int Depth)>();
+        var visited = new HashSet<(PdfObjectID Id, PdfObject? Direct)>();
+        // Shared leaves are read once. Shared /Kids are read again only from a shallower depth,
+        // where children cut by the depth limit may fit.
+        var expandedLeaves = new HashSet<(PdfObjectID Id, PdfObject? Direct)>();
+        var expandedKids = new Dictionary<(PdfObjectID Id, PdfObject? Direct), int>();
+        stack.Push((root, null, 0, 1));
+        while (stack.TryPop(out var entry))
+        {
+            ct.ThrowIfCancellationRequested();
+            if (takeItems is not null && !takeItems(0))
+                return;
+            if (entry.Kids is { } children)
+            {
+                if (entry.Index >= children.Elements.Count)
+                    continue;
+                if (takeItems is not null && !takeItems(1))
+                    return;
+                var child = Dictionary(children.Elements[entry.Index]);
+                stack.Push((null, children, entry.Index + 1, entry.Depth));
+                if (child is not null)
+                    stack.Push((child, null, 0, entry.Depth + 1));
+                continue;
+            }
+            if (entry.Depth > maxDepth)
+                continue;
+            if (visited.Count >= maxNodes)
+                return;
+            if (!visited.Add(Identity(entry.Node!)))
+                continue;
+            if (Array(entry.Node!.Elements[leaf]) is { } values && expandedLeaves.Add(Identity(values)))
+                pairs(values);
+            if (takeItems is not null && !takeItems(0))
+                return;
+            if (Array(entry.Node.Elements["/Kids"]) is { } kids &&
+                (!expandedKids.TryGetValue(Identity(kids), out var depth) || entry.Depth < depth))
+            {
+                expandedKids[Identity(kids)] = entry.Depth;
+                stack.Push((null, kids, 0, entry.Depth));
+            }
+        }
     }
 
     private PdfItem? Destination(PdfItem? item, IReadOnlyDictionary<PdfObjectID, PdfPage> pages,
@@ -371,7 +1309,8 @@ internal sealed class PdfMergeStructure(PdfDocument output, PdfMergeStructure.Li
     }
 
     private void CarryOutlines(PdfDictionary catalog, IReadOnlyDictionary<PdfObjectID, PdfPage> pages,
-        Dictionary<(bool Legacy, string Bytes), string> names, List<Outline> into, int depth, int count, CancellationToken ct)
+        Dictionary<(bool Legacy, string Bytes), string> names, List<Outline> into, int depth, int count, CancellationToken ct,
+        bool partial)
     {
         if (Dictionary(catalog.Elements["/Outlines"]) is not { } root)
             return;
@@ -410,7 +1349,11 @@ internal sealed class PdfMergeStructure(PdfDocument output, PdfMergeStructure.Li
             }
             if (Value(entry.Source.Elements["/F"]) is PdfInteger style)
                 dictionary.Elements["/F"] = new PdfInteger(style.Value);
-            var outline = new Outline(dictionary, Value(entry.Source.Elements["/Count"]) is PdfInteger { Value: > 0 });
+            var outline = new Outline(dictionary, Value(entry.Source.Elements["/Count"]) is PdfInteger { Value: > 0 })
+            {
+                Dead = partial && destination is null && (entry.Source.Elements.ContainsKey("/Dest") ||
+                    Dictionary(entry.Source.Elements["/A"]) is { } target && Name(target.Elements["/S"]) == "/GoTo"),
+            };
             entry.Into.Add(outline);
             count++;
             if (Dictionary(entry.Source.Elements["/First"]) is { } child)
@@ -419,73 +1362,149 @@ internal sealed class PdfMergeStructure(PdfDocument output, PdfMergeStructure.Li
     }
 
     private void CarryLinks(PdfDocument source, IReadOnlyDictionary<PdfObjectID, PdfPage> pages,
-        Dictionary<(bool Legacy, string Bytes), string> names, CancellationToken ct)
+        Dictionary<(bool Legacy, string Bytes), string> names, CancellationToken ct, bool partial)
     {
-        foreach (var page in source.Pages)
+        IEnumerable<(PdfDictionary Original, PdfDictionary Imported)> Pairs(PdfPage page)
         {
-            ct.ThrowIfCancellationRequested();
+            if (partial)
+            {
+                if (pages.ContainsKey(page.Reference!.ObjectID) &&
+                    _sourceAnnotations[source].TryGetValue(page.Reference.ObjectID, out var pairs))
+                    foreach (var pair in pairs)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        yield return pair;
+                    }
+                yield break;
+            }
             if (Array(page.Elements["/Annots"]) is not { } annotations ||
                 Array(pages[page.Reference!.ObjectID].Elements["/Annots"]) is not { } imported)
-                continue;
+                yield break;
             for (var i = 0; i < annotations.Elements.Count; i++)
             {
                 ct.ThrowIfCancellationRequested();
-                if (Dictionary(annotations.Elements[i]) is not { } annotation || Name(annotation.Elements["/Subtype"]) != "/Link")
+                if (Dictionary(annotations.Elements[i]) is not { } annotation)
                     continue;
                 var mapped = Imported(annotation) as PdfDictionary;
                 mapped ??= i < imported.Elements.Count ? Dictionary(imported.Elements[i]) : null;
-                // An /Annots array may list one annotation many times; rewriting it again would copy its action again.
-                if (mapped is null || !_links.Add(mapped))
+                if (mapped is not null)
+                    yield return (annotation, mapped);
+            }
+        }
+        foreach (var page in source.Pages)
+        {
+            ct.ThrowIfCancellationRequested();
+            foreach (var (annotation, mapped) in Pairs(page))
+            {
+                ct.ThrowIfCancellationRequested();
+                var subtype = Name(annotation.Elements["/Subtype"]);
+                if (subtype == "/FileAttachment")
+                    RememberAttachment(source, annotation, mapped, ct);
+                var link = subtype == "/Link";
+                if (!link && subtype != "/Widget")
                     continue;
-                if (annotation.Elements.ContainsKey("/Dest"))
+                // An /Annots array may list one annotation many times; rewriting it again would copy its action again.
+                if (!_rewrittenAnnotations.Add(mapped))
+                    continue;
+                if (link && annotation.Elements.ContainsKey("/Dest"))
                 {
                     var destination = Destination(annotation.Elements["/Dest"], pages, names, true);
                     if (destination is not null)
                         mapped.Elements["/Dest"] = destination;
                     else
+                    {
                         mapped.Elements.Remove("/Dest");
+                        if (partial)
+                            _rejectedLinks.Add(mapped);
+                    }
                 }
                 if (Dictionary(annotation.Elements["/A"]) is { } action && Name(action.Elements["/S"]) == "/GoTo")
                 {
-                    // Links sharing one action get one rewritten action; copying it per link would write a large
-                    // direct /Next graph once per link.
-                    var shared = Dictionary(mapped.Elements["/A"]);
-                    if (shared is not null && _actions.TryGetValue(shared, out var done))
-                    {
-                        if (done is null)
-                            mapped.Elements.Remove("/A");
-                        else
-                            mapped.Elements["/A"] = done.Reference;
-                        continue;
-                    }
-                    var destination = Destination(action.Elements["/D"], pages, names, true);
-                    if (destination is null)
-                    {
-                        mapped.Elements.Remove("/A");
-                        if (shared is not null)
-                            _actions.Add(shared, null);
-                    }
+                    if (RewriteGoTo(action, Dictionary(mapped.Elements["/A"]), pages, names) is { } rewritten)
+                        mapped.Elements["/A"] = rewritten.Reference;
                     else
                     {
-                        // A fresh dictionary, as the imported action may be shared; its other entries such as
-                        // /Next are already output objects and stay.
-                        var copy = new PdfDictionary(output);
-                        if (shared is not null)
-                            foreach (var entry in shared.Elements)
-                                copy.Elements[entry.Key] = entry.Value;
-                        copy.Elements["/S"] = new PdfName("/GoTo");
-                        copy.Elements["/D"] = destination;
-                        output.Internals.AddObject(copy);
-                        mapped.Elements["/A"] = copy.Reference;
-                        if (shared is not null)
-                            _actions.Add(shared, copy);
+                        mapped.Elements.Remove("/A");
+                        // A button without its jump is still a field; a link without one is nothing.
+                        if (partial && link)
+                            _rejectedLinks.Add(mapped);
                     }
                 }
+                if (!link)
+                    RewriteAdditionalActions(annotation, mapped, pages, names, ct);
             }
         }
     }
 
-    private void CarryFields(PdfDictionary catalog, CancellationToken ct)
+    // The rewritten action, or null when its destination doesn't resolve. Annotations sharing one action share the
+    // result; copying it per annotation would write a large direct /Next graph once per annotation.
+    private PdfDictionary? RewriteGoTo(PdfDictionary action, PdfDictionary? imported,
+        IReadOnlyDictionary<PdfObjectID, PdfPage> pages, Dictionary<(bool Legacy, string Bytes), string> names)
+    {
+        if (imported is not null && _actions.TryGetValue(imported, out var done))
+            return done;
+        PdfDictionary? copy = null;
+        if (Destination(action.Elements["/D"], pages, names, true) is { } destination)
+        {
+            // A fresh dictionary, as the imported action may be shared; its other entries such as /Next are already
+            // output objects and stay.
+            copy = new PdfDictionary(output);
+            if (imported is not null)
+                foreach (var entry in imported.Elements)
+                    copy.Elements[entry.Key] = entry.Value;
+            copy.Elements["/S"] = new PdfName("/GoTo");
+            copy.Elements["/D"] = destination;
+            output.Internals.AddObject(copy);
+        }
+        if (imported is not null)
+            _actions.Add(imported, copy);
+        return copy;
+    }
+
+    // Writers also store a button's jump under /AA (LibreOffice in /D, dvipdfmx in /U). The imported dictionary may be
+    // shared with a parent field, whose own actions stay, so the rewritten entries go into a copy.
+    private void RewriteAdditionalActions(PdfDictionary annotation, PdfDictionary mapped,
+        IReadOnlyDictionary<PdfObjectID, PdfPage> pages, Dictionary<(bool Legacy, string Bytes), string> names,
+        CancellationToken ct)
+    {
+        if (Dictionary(annotation.Elements["/AA"]) is not { } source ||
+            Dictionary(mapped.Elements["/AA"]) is not { } imported)
+            return;
+        if (!_additionalActions.TryGetValue(imported, out var result))
+        {
+            result = imported;
+            PdfDictionary? copy = null;
+            foreach (var key in source.Elements.Keys.ToArray())
+            {
+                ct.ThrowIfCancellationRequested();
+                if (Dictionary(source.Elements[key]) is not { } action || Name(action.Elements["/S"]) != "/GoTo")
+                    continue;
+                if (copy is null)
+                {
+                    copy = new PdfDictionary(output);
+                    foreach (var entry in imported.Elements)
+                        copy.Elements[entry.Key] = entry.Value;
+                }
+                if (RewriteGoTo(action, Dictionary(imported.Elements[key]), pages, names) is { } rewritten)
+                    copy.Elements[key] = rewritten.Reference;
+                else
+                    copy.Elements.Remove(key);
+            }
+            if (copy is not null)
+            {
+                result = copy.Elements.Count > 0 ? copy : null;
+                if (result is not null)
+                    output.Internals.AddObject(result);
+            }
+            _additionalActions.Add(imported, result);
+        }
+        if (result is null)
+            mapped.Elements.Remove("/AA");
+        else if (!ReferenceEquals(result, imported))
+            mapped.Elements["/AA"] = result.Reference;
+    }
+
+    private void CarryFields(PdfDictionary catalog, CancellationToken ct, HashSet<PdfDictionary>? widgets)
     {
         if (Dictionary(catalog.Elements["/AcroForm"]) is not { } form)
             return;
@@ -548,6 +1567,33 @@ internal sealed class PdfMergeStructure(PdfDocument output, PdfMergeStructure.Li
             }
             if (!valid || signature || Imported(root) is not PdfDictionary imported)
                 continue;
+            if (widgets is not null)
+            {
+                var kept = new HashSet<PdfDictionary>(ReferenceEqualityComparer.Instance);
+                for (var i = nodes.Count - 1; i >= 0; i--)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    if (Imported(nodes[i]) is not PdfDictionary mapped)
+                        continue;
+                    if (Array(mapped.Elements["/Kids"]) is { } kids)
+                    {
+                        var remaining = new PdfArray(output);
+                        foreach (var kid in kids.Elements)
+                        {
+                            ct.ThrowIfCancellationRequested();
+                            if (Dictionary(kid) is { } child && kept.Contains(child))
+                                remaining.Elements.Add(kid);
+                        }
+                        mapped.Elements["/Kids"] = remaining;
+                        if (remaining.Elements.Count > 0)
+                            kept.Add(mapped);
+                    }
+                    else if (widgets.Contains(mapped))
+                        kept.Add(mapped);
+                }
+                if (!kept.Contains(imported))
+                    continue;
+            }
             foreach (var node in nodes)
                 if (Dictionary(node.Elements["/DR"]) is { } local)
                     foreach (var kind in ResourceKinds)
@@ -1098,20 +2144,59 @@ internal sealed class PdfMergeStructure(PdfDocument output, PdfMergeStructure.Li
 
     internal void Write(CancellationToken ct)
     {
-        var catalog = output.Internals.Catalog;
-        if (_destinations.Count > 0)
+        var prune = new Stack<(List<Outline> Items, bool Finish)>();
+        prune.Push((_outlines, false));
+        while (prune.TryPop(out var branch))
         {
-            var pairs = new PdfArray(output);
-            foreach (var value in _destinations.Values)
+            ct.ThrowIfCancellationRequested();
+            if (branch.Finish)
+            {
+                // A dead destination may still head a useful group; only empty dead branches disappear.
+                branch.Items.RemoveAll(outline =>
+                {
+                    ct.ThrowIfCancellationRequested();
+                    return outline.Dead && outline.Children.Count == 0;
+                });
+                continue;
+            }
+            prune.Push((branch.Items, true));
+            foreach (var outline in branch.Items)
             {
                 ct.ThrowIfCancellationRequested();
-                pairs.Elements.Add(value.Name);
-                pairs.Elements.Add(value.Destination);
+                if (outline.Children.Count > 0)
+                    prune.Push((outline.Children, false));
             }
-            var tree = new PdfDictionary(output);
-            tree.Elements["/Names"] = pairs;
+        }
+        var catalog = output.Internals.Catalog;
+        if (_destinations.Count > 0 || _attachments.Count > 0)
+        {
             var names = new PdfDictionary(output);
-            names.Elements["/Dests"] = tree;
+            if (_destinations.Count > 0)
+            {
+                var pairs = new PdfArray(output);
+                foreach (var value in _destinations.Values)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    pairs.Elements.Add(value.Name);
+                    pairs.Elements.Add(value.Destination);
+                }
+                var tree = new PdfDictionary(output);
+                tree.Elements["/Names"] = pairs;
+                names.Elements["/Dests"] = tree;
+            }
+            if (_attachments.Count > 0)
+            {
+                var pairs = new PdfArray(output);
+                foreach (var value in _attachments.Values)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    pairs.Elements.Add(value.Name);
+                    pairs.Elements.Add(value.Specification.Reference!);
+                }
+                var tree = new PdfDictionary(output);
+                tree.Elements["/Names"] = pairs;
+                names.Elements["/EmbeddedFiles"] = tree;
+            }
             catalog.Elements["/Names"] = names;
         }
         if (_outlines.Count > 0)
@@ -1174,5 +2259,56 @@ internal sealed class PdfMergeStructure(PdfDocument output, PdfMergeStructure.Li
             output.Internals.AddObject(form);
             catalog.Elements["/AcroForm"] = form.Reference;
         }
+        if (_anyLabels)
+        {
+            var nums = new PdfArray(output);
+            var remaining = limits.StringBytes;
+            Page? previous = null;
+            var previousIndex = 0;
+            for (var index = 0; index < _labels.Count;)
+            {
+                ct.ThrowIfCancellationRequested();
+                var page = _labels[index];
+                var end = index + 1;
+                while (end < _labels.Count && Joins(page, _labels[end], end - index))
+                {
+                    ct.ThrowIfCancellationRequested();
+                    end++;
+                }
+                if (page.Prefix is { Value.Length: > 0 } prefix)
+                {
+                    var cost = ByteCount(prefix);
+                    if (cost <= remaining)
+                        remaining -= cost;
+                    else
+                        page = page with { Prefix = null, TextId = 0 };
+                }
+                if (previous is null || !Joins(previous, page, index - previousIndex))
+                {
+                    var section = new PdfDictionary(output);
+                    if (page.Style is not null)
+                    {
+                        section.Elements["/S"] = new PdfName(page.Style);
+                        if (page.Number != 1)
+                            section.Elements["/St"] = new PdfInteger(page.Number);
+                    }
+                    if (page.Prefix is { Value.Length: > 0 } text)
+                        section.Elements["/P"] = new PdfString(text.Value, text.Encoding);
+                    nums.Elements.Add(new PdfInteger(index));
+                    nums.Elements.Add(section);
+                    previous = page;
+                    previousIndex = index;
+                }
+                index = end;
+            }
+            var tree = new PdfDictionary(output);
+            tree.Elements["/Nums"] = nums;
+            output.Internals.AddObject(tree);
+            catalog.Elements["/PageLabels"] = tree.Reference;
+        }
     }
+
+    private static bool Joins(Page first, Page next, int distance) =>
+        first.Style == next.Style && first.TextId == next.TextId &&
+        (first.Style is null || (long)first.Number + distance == next.Number);
 }

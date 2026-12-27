@@ -36,8 +36,9 @@ public sealed partial class WhisperConverter : IConverter
 
     private static IReadOnlyList<ConversionEdge> BuildEdges()
     {
-        var videos = FormatRegistry.Known.Where(f => f.Category == FormatCategory.Video).Select(f => f.Id).ToList();
-        var audios = FormatRegistry.Known.Where(f => f.Category == FormatCategory.Audio).Select(f => f.Id).ToList();
+        // Local HLS playlists (.m3u8) open to ts or mp4 through HlsPlaylistConverter first.
+        var videos = FormatRegistry.Known.Where(f => f.Category == FormatCategory.Video && f.Id is not (DvdVideoIso.IfoFormat or "m3u8")).Select(f => f.Id).ToList();
+        var audios = FormatRegistry.Known.Where(f => f.IsSound).Select(f => f.Id).ToList();
         return
         [
             // Video -> SRT transcription directly
@@ -51,9 +52,6 @@ public sealed partial class WhisperConverter : IConverter
 
     public EngineStatus GetStatus()
     {
-        if (!OperatingSystem.IsWindows())
-            return EngineStatus.Unavailable("engine.reason.unsupported_platform");
-
         var (cli, model) = LocateTools();
         if (cli is null || model is null)
             return EngineStatus.Unavailable("engine.reason.not_installed");
@@ -106,24 +104,25 @@ public sealed partial class WhisperConverter : IConverter
         if (!string.IsNullOrEmpty(cliPath) && Path.GetDirectoryName(cliPath) is { } cliDir && Directory.Exists(cliDir))
             searchDirs.Add(cliDir);
 
-        string[] preferredModels = ["ggml-large-v3-turbo.bin", "ggml-base.bin", "ggml-small.bin", "ggml-tiny.bin"];
-
-        foreach (var dir in searchDirs.Distinct())
-        {
-            foreach (var pref in preferredModels)
-            {
-                var candidate = Path.Combine(dir, pref);
-                if (File.Exists(candidate))
-                    return candidate;
-            }
-
-            var anyBin = Directory.GetFiles(dir, "*.bin").FirstOrDefault();
-            if (anyBin is not null)
-                return anyBin;
-        }
-
-        return null;
+        return PickModel(searchDirs);
     }
+
+    /// <summary>
+    /// The model to transcribe with among the <c>*.bin</c> files in <paramref name="dirs"/>: the largest one, since a
+    /// bigger Whisper model hears more (tiny &lt; base &lt; small &lt; medium &lt; large) and Filee itself only downloads
+    /// <c>ggml-base.bin</c>. A user who adds <c>ggml-small.bin</c> or <c>ggml-medium.bin</c> next to it, or keeps one in
+    /// their own copy's folder, gets that model. English-only models (<c>*.en.bin</c>) come after multilingual ones, so
+    /// speech in other languages isn't forced through them.
+    /// </summary>
+    internal static string? PickModel(IEnumerable<string> dirs) =>
+        dirs.Distinct(StringComparer.OrdinalIgnoreCase)
+            .Where(Directory.Exists)
+            .SelectMany(dir => new DirectoryInfo(dir).GetFiles("*.bin"))
+            .OrderBy(file => file.Name.EndsWith(".en.bin", StringComparison.OrdinalIgnoreCase))
+            .ThenByDescending(file => file.Length)
+            .ThenBy(file => file.Name, StringComparer.OrdinalIgnoreCase)
+            .Select(file => file.FullName)
+            .FirstOrDefault();
 
     public async Task<IReadOnlyList<string>> ConvertAsync(ConversionStep step, IProgress<double>? progress, CancellationToken cancellationToken)
     {
@@ -168,17 +167,7 @@ public sealed partial class WhisperConverter : IConverter
             : step.Preset.Media.SpokenLanguage.Trim();
 
         var threads = Math.Clamp(Environment.ProcessorCount, 1, 8).ToString(CultureInfo.InvariantCulture);
-        var whisperArgs = new[]
-        {
-            "-m", modelPath,
-            "-f", audioWav,
-            "-osrt",
-            "-of", outPrefix,
-            "-l", lang,
-            "-t", threads,
-            "-sow",
-            "-pp"
-        };
+        var whisperArgs = BuildArguments(modelPath, audioWav, outPrefix, lang, threads, EngineEnvironment.WhisperExtraArguments, _logger);
 
         var whisperResult = await ProcessRunner.RunAsync(
             whisperCli,
@@ -211,6 +200,106 @@ public sealed partial class WhisperConverter : IConverter
         }
         progress?.Report(1.0);
         return [output];
+    }
+
+    // Flags the user's extra arguments can't change: Filee reads the SRT it names, from the model and audio it chose.
+    private static readonly HashSet<string> ValueFlags = new(StringComparer.Ordinal) { "-m", "--model", "-f", "--file", "-of", "--output-file" };
+
+    private static readonly HashSet<string> OutputFlags = new(StringComparer.Ordinal)
+    {
+        "-otxt", "--output-txt", "-ovtt", "--output-vtt", "-osrt", "--output-srt", "-olrc", "--output-lrc",
+        "-owts", "--output-words", "-ocsv", "--output-csv", "-oj", "--output-json", "-ojf", "--output-json-full",
+    };
+
+    /// <summary>Filee's own whisper-cli arguments, then the user's (Settings → Engines) without the ones Filee depends on.</summary>
+    internal static List<string> BuildArguments(string modelPath, string audioWav, string outPrefix, string lang, string threads,
+        string? extraArguments, ILogger? logger = null)
+    {
+        List<string> args =
+        [
+            "-m", modelPath,
+            "-f", audioWav,
+            "-osrt",
+            "-of", outPrefix,
+            "-l", lang,
+            "-t", threads,
+            "-sow",
+            "-pp"
+        ];
+        args.AddRange(KeepUserArguments(SplitArguments(extraArguments), logger));
+        return args;
+    }
+
+    /// <summary>
+    /// Drops the flags Filee sets itself (and the value after <c>-m</c>, <c>-f</c>, <c>-of</c>) and words that belong to no
+    /// flag, with a warning.
+    /// </summary>
+    internal static List<string> KeepUserArguments(IReadOnlyList<string> arguments, ILogger? logger = null)
+    {
+        var kept = new List<string>();
+        var valueMayFollow = false;
+        for (var i = 0; i < arguments.Count; i++)
+        {
+            var argument = arguments[i];
+            var isFlag = argument.StartsWith('-');
+            // Neither a flag nor a flag's value: whisper-cli would take it as one more sound file ("-" as its standard input)
+            // and write that file's subtitles next to it.
+            if (argument == "-" || !isFlag && !valueMayFollow)
+            {
+                logger?.LogWarning("Ignoring the extra Whisper argument {Argument}: it belongs to no flag. A path with spaces needs quotes.", argument);
+                valueMayFollow = false;
+                continue;
+            }
+            valueMayFollow = isFlag;
+            var takesValue = ValueFlags.Contains(argument);
+            if (!takesValue && !OutputFlags.Contains(argument))
+            {
+                kept.Add(argument);
+                continue;
+            }
+            logger?.LogWarning("Ignoring the extra Whisper argument {Flag}: Filee sets it itself.", argument);
+            valueMayFollow = false;
+            if (takesValue)
+                i++;
+        }
+        return kept;
+    }
+
+    /// <summary>
+    /// Splits a command line like a shell: spaces separate, double quotes group (and are removed), a backslash is
+    /// literal so Windows paths survive. A quote that is never closed takes the rest as one argument.
+    /// </summary>
+    internal static List<string> SplitArguments(string? text)
+    {
+        var result = new List<string>();
+        if (string.IsNullOrWhiteSpace(text))
+            return result;
+        var current = new StringBuilder();
+        var started = false;
+        var quoted = false;
+        foreach (var c in text)
+        {
+            if (c == '"')
+            {
+                quoted = !quoted;
+                started = true;
+            }
+            else if (char.IsWhiteSpace(c) && !quoted)
+            {
+                if (started)
+                    result.Add(current.ToString());
+                current.Clear();
+                started = false;
+            }
+            else
+            {
+                current.Append(c);
+                started = true;
+            }
+        }
+        if (started)
+            result.Add(current.ToString());
+        return result;
     }
 
     /// <summary>The spoken text of Whisper's SRT. Silence gives an SRT without cues, and an empty text like it.</summary>

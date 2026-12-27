@@ -37,6 +37,7 @@ public class AskedCompressionTests
     [Theory]
     [InlineData("compress-image", "photo.jpg", CompressionKind.Image)]
     [InlineData("compress-image", "photo.webp", CompressionKind.Image)]
+    [InlineData("compress-image", "photo.jxl", CompressionKind.Image)]
     [InlineData("compress-image", "screen.png", null)]
     [InlineData("compress-image", "phone.heic", null)]
     [InlineData("compress-image", "scan.tiff", null)]
@@ -55,8 +56,25 @@ public class AskedCompressionTests
         var toJpg = new Preset { TargetFormat = "jpg", AskCompression = true };
 
         Assert.Equal(CompressionKind.Image, AskedCompression.KindOf(toJpg, "screen.png"));
+        Assert.Equal(CompressionKind.Image, AskedCompression.KindOf(new Preset { TargetFormat = "jxl", AskCompression = true }, "screen.png"));
         Assert.Equal([CompressionKind.Image, CompressionKind.Pdf],
             AskedCompression.KindsOf(new Preset { TargetFormat = BuiltInData.SameAsSource }, ["b.pdf", "a.jpg", "c.jpg", "notes.txt"]));
+    }
+
+    [Theory]
+    [InlineData("clip.mp4", CompressionKind.Image)]
+    [InlineData("clip.mkv", CompressionKind.Image)]
+    [InlineData("anim.gif", CompressionKind.Image)]
+    [InlineData("photo.png", CompressionKind.Image)]
+    [InlineData("song.mp3", null)]
+    public void A_video_converted_to_webp_gets_a_picture_quality_like_a_gif(string file, CompressionKind? kind) =>
+        Assert.Equal(kind, AskedCompression.KindOf(new Preset { TargetFormat = "webp", AskCompression = true }, file));
+
+    [Fact]
+    public void A_video_converted_to_another_picture_format_still_has_no_level_to_choose()
+    {
+        // Only WebP is written as an animation by FFmpeg; a JPG of a video is one still frame.
+        Assert.Null(AskedCompression.KindOf(new Preset { TargetFormat = "jpg", AskCompression = true }, "clip.mp4"));
     }
 
     /// <summary>

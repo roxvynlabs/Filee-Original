@@ -4,6 +4,11 @@ in data beside the executable. On first start the app offers to copy existing
 profile data and downloaded engines into unused portable data, leaving originals intact.
 Installing with install.sh uses the normal user profile instead.
 
+Packagers: delete filee.portable (and any data folder) from an installed copy,
+for example after cp -a into /opt/filee, as install.sh does. With the marker,
+Filee keeps its data in data beside the executable; where users can't write
+there, it shows an error and does not start.
+
 Run ./install.sh to install for the current user. It requires Python 3, creates
 an application launcher and ~/.local/bin/filee, and does not require root.
 Run ./install.sh --upgrade to safely upgrade an existing installation in place
@@ -44,7 +49,8 @@ sudo pacman -S icu openssl krb5 zlib fontconfig freetype2 libx11 libice libsm li
 
 Later Ubuntu releases ship a newer libicu (find its name with apt-cache search
 libicu). Other distributions use different package names. The desktop needs an
-X11 server (or XWayland), fontconfig, FreeType and the X11 libraries above.
+X11 server (or XWayland), FreeType and the X11 libraries above. The desktop and
+filee-cli both need fontconfig: it finds a font for text in any script.
 X11 supports the global gesture toolbar; it needs libXtst and libXt (libxtst6,
 libxt6). A native Wayland session has additional input restrictions; use the
 drop window and file-manager actions, or the experimental setup below.

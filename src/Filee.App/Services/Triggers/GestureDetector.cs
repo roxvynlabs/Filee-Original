@@ -139,7 +139,8 @@ public sealed class GestureDetector
     /// then press Ctrl to copy). Treat it like a drag gesture that just passed the threshold. Caller holds the lock.
     /// Only during a press: on macOS a move right after the release can still report the button held (the hook reads
     /// the mask of each event from the session's state), and a drag gesture starting then wiped the donut before the
-    /// drop reached it (#784).
+    /// drop reached it (#784). A gesture with <see cref="TriggerGesture.AllowLateModifier"/> off is skipped: its modifiers
+    /// count only when held as the button went down (#1863).
     /// </summary>
     private TriggerGesture? DetectLateModifier(int x, int y, ModifierKeys modifiers, TriggerMouseButton heldButton)
     {
@@ -147,7 +148,7 @@ public sealed class GestureDetector
             return null;
 
         var late = _gestures.FirstOrDefault(g =>
-            g.Kind == TriggerKind.Drag && g.Button == heldButton && g.Modifiers == modifiers);
+            g.Kind == TriggerKind.Drag && g.AllowLateModifier && g.Button == heldButton && g.Modifiers == modifiers);
         if (late is null)
             return null;
         if (ScopeFilter(late, x, y))
@@ -205,21 +206,25 @@ public sealed class GestureDetector
     /// <summary>A key went down. <paramref name="key"/> is the key name without the "Vc" prefix, e.g. "Space".</summary>
     public void KeyDown(string key, ModifierKeys modifiers)
     {
-        TriggerGesture? fire;
-        int x, y;
+        var (fire, x, y) = ChordFor(key, modifiers);
+        if (fire is not null)
+            KeyChordTriggered?.Invoke(fire, x, y);
+    }
+
+    /// <summary>The shortcut that <paramref name="key"/> fires with <paramref name="modifiers"/> held, and the last cursor position.</summary>
+    public (TriggerGesture? Gesture, int X, int Y) ChordFor(string key, ModifierKeys modifiers)
+    {
         lock (_lock)
         {
             if (Paused)
-                return;
-            (x, y) = (_lastX, _lastY);
+                return (null, 0, 0);
+            var (x, y) = (_lastX, _lastY);
             // Two shortcuts on one key (one per scope, say): the first whose scope fits fires.
-            fire = _gestures.FirstOrDefault(g =>
+            return (_gestures.FirstOrDefault(g =>
                 g.Kind == TriggerKind.KeyChord &&
                 string.Equals(g.Key, key, StringComparison.OrdinalIgnoreCase) &&
                 g.Modifiers == modifiers &&
-                ScopeFilter(g, x, y));
+                ScopeFilter(g, x, y)), x, y);
         }
-        if (fire is not null)
-            KeyChordTriggered?.Invoke(fire, x, y);
     }
 }

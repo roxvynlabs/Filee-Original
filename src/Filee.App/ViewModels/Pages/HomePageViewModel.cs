@@ -58,8 +58,10 @@ public sealed partial class HistoryItemViewModel : ObservableObject
         FormatBadge = extension.Length > 4 ? extension[..4] : extension;
         var picture = _output ?? entry.Sources.FirstOrDefault(s => HistoryThumbnails.CanShow(s) && ConversionService.Exists(s));
         ThumbnailSource = picture is not null && HistoryThumbnails.CanShow(picture) ? picture : null;
-        // Only entries that remember their preset (Filee 1.8 and later) and still have a failed file to convert.
-        CanRetry = conversions is not null && entry.Preset is not null && entry.Failures.Any(f => ConversionService.Exists(f.Source));
+        // Only entries that remember their preset (Filee 1.8 and later) and still have a failed file that preset can
+        // convert.
+        CanRetry = conversions is not null && entry.Preset is not null
+                   && entry.Failures.Any(f => !f.FailsAgainAsItWas && ConversionService.Exists(f.Source));
         CanUndo = store is not null && UndoLeft();
         UndoneText = entry.Undone ? loc[entry.OriginalsInTrash ? "home.undone_original" : "home.undone"] : "";
     }
@@ -119,7 +121,8 @@ public sealed partial class HistoryItemViewModel : ObservableObject
     private void Retry()
     {
         if (_conversions is not null && _entry.Preset is not null)
-            _conversions.Retry(_entry.Failures.Select(f => f.Source), _entry.Preset, _entry.WatchRuleId);
+            _conversions.Retry(_entry.Failures.Where(f => !f.FailsAgainAsItWas).Select(f => f.Source), _entry.Preset,
+                _entry.WatchRuleId);
     }
 
     [ObservableProperty] private bool _canUndo;
@@ -177,6 +180,13 @@ public sealed partial class HistoryItemViewModel : ObservableObject
         UndoError = _loc.Format("home.undo_failed", Path.GetFileName(output.Path), _loc[refusal.ReasonKey]);
         CanUndo = UndoLeft();
     }
+
+    /// <summary>
+    /// The card's X: drops this conversion from the history. Its results and sources stay where they are; only the entry
+    /// is forgotten (Clear drops them all). The list is rebuilt from the store's change notification.
+    /// </summary>
+    [RelayCommand]
+    private void RemoveFromHistory() => _store?.RemoveHistory(_entry);
 
     [RelayCommand]
     private void OpenFolder()
@@ -406,14 +416,15 @@ public sealed partial class HomePageViewModel : ObservableObject, IDisposable
     {
         var query = Search.Trim();
         // The entries are picked first, then built: building one looks for its outputs on disk.
-        var entries = _store.History
+        var history = _store.HistorySnapshot();
+        var entries = history
             .Where(entry => query.Length == 0 || Matches(entry, query, _loc))
             .Take(Shown)
             .ToList();
         History.Clear();
         foreach (var entry in entries)
             History.Add(new HistoryItemViewModel(entry, _loc, _platform, _conversions, _store));
-        IsEmpty = _store.History.Count == 0;
+        IsEmpty = history.Count == 0;
         NoMatches = !IsEmpty && History.Count == 0;
         LoadThumbnails();
     }
